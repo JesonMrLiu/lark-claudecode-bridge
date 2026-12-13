@@ -1,20 +1,20 @@
-// ============ 记忆增强（OpenViking 长期记忆，生命周期方案 §6.7/§6.8/§6.9 + 最终方案 v1.1） ============
-// 页内双 Tab（最终方案 §六：「服务与配置」|「用户与密钥」，形态同配置页分栏；侧边栏不加一级导航）：
-// - Tab1 服务与配置：双视图（未安装向导 / 已安装管理）——总开关 + 服务状态（五步流水线 stepper
-//   + 启停/检查修复/刷新）+ 模型配置（P2 双端点：vlm 块与 embedding 块各自独立端点/Key）。
+// ============ 记忆增强（OpenViking 长期记忆） ============
+// 页内双 Tab：「服务与配置」|「用户与密钥」（形态同配置页分栏；侧边栏不加一级导航）。
+// - Tab1 服务与配置：服务状态 Panel（总开关 + 状态指标 + 启停/检查修复/刷新 + 安装流水线 stepper）
+//   + 模型配置 Panel（下划线式子 Tab：提炼 VLM | 向量 | 意图 | Rerank，各自独立配置；
+//   P2 双端点，可选块 ✓ 角标；Rerank 支持「不启用」一键停用，二次确认后清空三件配置）。
 //   P1 保存即生效：模型变更保存后弹「立即生效」确认 → /api/memory/apply 重渲染 ov.conf + 重启服务。
-// - Tab2 用户与密钥：一键初始化 / 用户列表（web / 机器人） / 打开记忆空间（密钥进剪贴板 + 自动
-//   新标签开 1933，Ctrl+V 一次连接） / 复制·重置·删除（重置删除均二次确认，删除先备份）。
-//   显示名称（✏️）：中文对照映射走 doc.memory.displayNames（LCB 侧，服务端无显示名字段）；
-//   用户 ID 只读——OpenViking 无 rename 接口且 user_id 硬编码进密钥与数据目录，禁止修改。
-//   api_key 模式但 web 用户未建时 Tab 亮红点「待初始化鉴权」（前置化浏览器 401 重定向类问题）。
+// - Tab2 用户与密钥：Studio 快捷栏（Root 密钥复制/打开） + 记忆用户列表（.urow：打开空间 /
+//   复制 Key / 编辑显示名 / 重置 / 删除） + 机器人关联（identityMap，保存热重载自动重签）。
+//   「记忆粒度」升级（bot×人）后端暂未开放，页面暂不展示该卡（恢复点见 git 历史）。
+// 文案原则：字段靠「标题 + placeholder」自明，长解释收敛进 ⓘ 弹窗 / title 悬浮 / details 折叠。
 // 配置读写走标准 doc 管道（saveDoc → PUT /api/config，secret 自动回填）；测试连接走
 // /api/memory/test-connection（表单现值，不落盘）；安装/启停走 /api/memory/install|start|stop。
 import { S, $, esc, api, toast, saveDoc, hooks, refresh } from '../core.js';
 import { confirmDialog, openModal, closeModal } from '../ui.js';
 
-/** 服务商预设（§6.8 填表助手：只预填已知值，全部可见可改）。预设只填主块（vlm）；
- *  向量块留空沿用主块——跨厂商组合时单独填向量端点/Key（P2 双端点拆分语义） */
+/** 服务商预设（填表助手：只预填空字段，已填值不覆盖）。预设只填主块（vlm）；
+ *  向量块留空沿用主块——跨厂商组合时单独填向量端点/Key */
 const PRESETS = {
   glm: { label: '智谱 GLM', api_base: 'https://open.bigmodel.cn/api/paas/v4', vlm_model: 'glm-4.7', embedding_model: 'embedding-3', key_hint: 'open.bigmodel.cn 的 API Key' },
   volcengine: { label: '火山方舟', api_base: 'https://ark.cn-beijing.volces.com/api/v3', vlm_model: '', embedding_model: '', key_hint: '方舟 API Key；模型名填推理接入点 EP ID' },
@@ -26,11 +26,11 @@ const DOC_URL = 'https://github.com/volcengine/OpenViking';
 
 /** 探活失败分类 → 下一步行动建议（后端 reason 驱动；not-running 由状态机接管，不在此列） */
 const REASON_HINT = {
-  auth: '鉴权失败——api_key 模式下网页/机器人各需一把用户密钥。点「用户与密钥」Tab 一键初始化，或检查 ov.conf 的 root key 与本页保存的 API Key 是否一致。（若是在 1933 的 Studio 里登录被拒：要填的是 **Root 或账号管理员 API 密钥**，见「用户与密钥」Tab 顶部的「连接 OpenViking Studio」指引卡，一键复制即可）',
-  timeout: '服务无响应——进程可能卡死，可「一键检查 / 修复」重拉',
+  auth: '鉴权失败——api_key 模式下网页/机器人各需一把用户密钥：到「用户与密钥」一键初始化，或检查 Root Key 与本页保存的 API Key 是否一致',
+  timeout: '服务无响应——进程可能卡死，可「检查修复」重拉',
   unreachable: '端点不可达——检查服务端点地址与网络（远程模式常见），或服务是否监听该地址',
-  'http-error': '服务返回异常状态码——可「一键检查 / 修复」重拉，或查看服务日志定位',
-  unhealthy: '服务进程在但自报异常——可「一键检查 / 修复」重拉，或查看服务日志定位',
+  'http-error': '服务返回异常状态码——可「检查修复」重拉，或查看服务日志定位',
+  unhealthy: '服务进程在但自报异常——可「检查修复」重拉，或查看服务日志定位',
 };
 
 /** 向导 idle 态的五步预览（真实进度以 /api/memory/install/status 为准） */
@@ -82,18 +82,15 @@ const infoCell = (icon, label, valueHtml, span = 1) =>
     <div style="font-size:13px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;line-height:1.5">${valueHtml}</div>
   </div>`;
 
-/** 页头说明行（卡片外，双 Tab 共用）：一句话定位 + 文档外链 */
-const pageIntro = `<div style="display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;margin:0 0 14px">
-<!--  <span class="hint" style="font-size:12.5px">OpenViking 长期记忆：每条消息自动召回相关历史、会话归档自动提炼，按「记忆身份（OpenViking 用户）」隔离存储——每台机器人关联且仅关联一个身份，多台机器人关联同一身份即共享记忆（在「用户与密钥」Tab 管理）。</span>-->
-  <span class="hint" style="font-size:12.5px">OpenViking 长期记忆：每条消息自动召回相关历史、会话归档自动提炼，按「记忆身份（OpenViking 用户）」隔离存储——每台机器人关联且仅关联一个身份。</span>
-  <!--<a href="${DOC_URL}" target="_blank" rel="noreferrer" style="font-size:12.5px;flex:0 0 auto;margin-left:auto">查看文档 ↗</a>-->
-</div>`;
-
-// ============ 页内双 Tab（最终方案 §六：「服务与配置」|「用户与密钥」） ============
+// ============ 页内双 Tab（「服务与配置」|「用户与密钥」） ============
 
 /** 当前 Tab（模块级：rerender 保持）；用户快照（红点判定 + Tab2 渲染数据） */
 let activeTab = 'service';
 let usersSnapshot = null;
+/** 总开关关闭时禁用服务操作按钮（rerender 重置；renderInstallState 与之求或） */
+let svcOff = false;
+/** 模型配置当前子 Tab（模块级：rerender 保持，不跳回第一个 Tab） */
+let modelTab = 'vlm';
 
 /** 切 Tab（重渲染整个记忆页——S.doc/状态已在内存，切换零请求） */
 function switchTab(tab) {
@@ -101,12 +98,12 @@ function switchTab(tab) {
   hooks.rerender();
 }
 
-/** Tab 条：与「权限」页同款标准 .tabs 组件（下划线高亮，main.css 统一样式）；待初始化时 Tab2 亮红点 */
+/** Tab 条：与「权限」页同款标准 .tabs 组件；待初始化时 Tab2 亮红点 */
 function tabBarHtml(authInitNeeded) {
-  const dot = ' <span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--danger);vertical-align:2px" title="待初始化鉴权：服务为 api_key 模式但网页端用户未创建"></span>';
+  const dot = authInitNeeded ? '<span class="dot err" style="margin-left:6px" title="待初始化鉴权：服务为 api_key 模式但网页端用户未创建"></span>' : '';
   return `<div class="tabs">
     <button data-memtab="service" class="${activeTab === 'service' ? 'active' : ''}">服务与配置</button>
-    <button data-memtab="users" class="${activeTab === 'users' ? 'active' : ''}">用户与密钥${authInitNeeded ? dot : ''}</button>
+    <button data-memtab="users" class="${activeTab === 'users' ? 'active' : ''}">用户与密钥${dot}</button>
   </div>`;
 }
 
@@ -131,16 +128,16 @@ function deriveState(st, svcInstalled) {
   }
 }
 
-/** 状态元数据：标签 + tag 色（css 定义 ok/off/err）+ 状态横幅底色 */
+/** 状态元数据：标签 + tag 色（css 定义 ok/off/err） */
 const STATE_META = {
-  running: { label: '运行中', cls: 'ok', bg: 'var(--ok-bg)' },
-  stopped: { label: '已停止', cls: 'off', bg: 'var(--off-bg)' },
-  auth: { label: '鉴权失败', cls: 'err', bg: 'var(--err-bg)' },
-  timeout: { label: '无响应', cls: 'err', bg: 'var(--err-bg)' },
-  unreachable: { label: '端点不可达', cls: 'err', bg: 'var(--err-bg)' },
-  unhealthy: { label: '服务异常', cls: 'err', bg: 'var(--err-bg)' },
-  error: { label: '未知错误', cls: 'err', bg: 'var(--err-bg)' },
-  'not-installed': { label: '未安装', cls: 'off', bg: 'var(--off-bg)' },
+  running: { label: '运行中', cls: 'ok' },
+  stopped: { label: '已停止', cls: 'off' },
+  auth: { label: '鉴权失败', cls: 'err' },
+  timeout: { label: '无响应', cls: 'err' },
+  unreachable: { label: '端点不可达', cls: 'err' },
+  unhealthy: { label: '服务异常', cls: 'err' },
+  error: { label: '未知错误', cls: 'err' },
+  'not-installed': { label: '未安装', cls: 'off' },
 };
 
 /** 记忆插件加载渠道标注（status.plugin.source）：与任务装配实际加载源一一对应 */
@@ -154,16 +151,16 @@ const PLUGIN_SOURCE_LABEL = {
  *  与 LCB 侧「加载渠道」是两回事（加载渠道 ✓ 不代表启用 ✓）。missing 且记忆开启 = env 通道
  *  启用（LCB 每任务下发 OPENVIKING_MEMORY_ENABLED，无须任何文件） */
 const CLIENT_CONF_LABEL = {
-  'lcb-managed': '客户端配置 LCB 托管',
-  'user-managed': '客户端配置本机自管',
-  external: '外部 ov.conf 接入',
-  missing: 'env 通道启用',
+  'lcb-managed': 'LCB 托管',
+  'user-managed': '本机自管',
+  external: '外部 ov.conf',
+  missing: 'env 通道',
 };
 
 /** 记忆插件 cell 尾部的启用徽标：未启用红字提醒（全绿但 hooks 空转的历史盲区在此现形） */
 function clientConfBadge(p) {
   if (!p) return '';
-  if (p.clientEnabled === false) return ' <span class="hint" style="color:var(--warn-tx)">未启用（无 env、无配置文件）</span>';
+  if (p.clientEnabled === false) return ' <span class="hint" style="color:var(--warn-tx)" title="无 env、无客户端配置文件——插件不会被启用">未启用</span>';
   const label = p.clientConfState && CLIENT_CONF_LABEL[p.clientConfState];
   return label ? ` <span class="hint" title="插件侧启用判定：env 优先，客户端配置兜底（${esc(p.clientConfPath || '')}）">${esc(label)}</span>` : '';
 }
@@ -172,93 +169,84 @@ function clientConfBadge(p) {
 
 function modelFormHtml(model, endpoint) {
   const secretVal = (v) => (v && typeof v === 'object' && v.secretSet) ? v.secretHint : '';
-  // 向量块独立凭证展示：own=显式配置（输入框脱敏提示「留空不修改」）；未配置=沿用主块（提示现沿用值）
+  // 向量块独立凭证展示：own=显式配置；未配置=沿用主块（placeholder 提示现沿用语义）
   const embOwn = !!model.embeddingKeyOwn;
   const embKeyHint = secretVal(model.embeddingApiKey);
-  const embKeyPlaceholder = embOwn
-    ? `已保存 ${embKeyHint || '••••'}，留空不修改`
-    : embKeyHint ? `当前沿用主 Key ${embKeyHint}，填写后独立` : '留空沿用主 Key（可单独指定）';
-  const embBasePlaceholder = model.embeddingApiBaseResolved || '留空沿用主端点';
-  // 意图模型块（可选）展示数据：端点/Key 的「已生效沿用值」由后端按渲染 ov.conf 同口径给出
+  // 意图模型块（可选）：端点/Key 的「已生效沿用值」由后端按渲染 ov.conf 同口径给出
   const qpOwn = !!model.queryPlannerKeyOwn;
   const qpKeyHint = secretVal(model.queryPlannerApiKeyResolved);
-  const qpKeyPlaceholder = qpOwn
-    ? `已保存 ${qpKeyHint || '••••'}，留空不修改`
-    : `留空沿用主 Key${qpKeyHint ? `（现生效 ${qpKeyHint}）` : ''}`;
-  const qpBasePlaceholder = model.queryPlannerApiBaseResolved || '留空沿用主端点';
   const qpSet = !!model.queryPlannerModel;
   // Rerank 块（可选）：Key/端点均不沿用主块，三件齐全才启用
   const rrOwn = !!model.rerankKeyOwn;
   const rrKeyHint = secretVal(model.rerankApiKey);
-  const rrKeyPlaceholder = rrOwn ? `已保存 ${rrKeyHint || '••••'}，留空不修改` : '独立 Key（不沿用主 Key）';
   const rrSet = !!(model.rerankModel && model.rerankApiBase && model.rerankApiKey);
-  // 左右两栏面板（提炼主模型 | 向量模型）：用「权限」页同款 row-2col 响应式栅格，窄屏自动上下叠放
-  const panel = (title, hint, inner) => `
-    <div style="border:1px solid var(--border);border-radius:10px;padding:14px 16px 4px;background:var(--field);min-width:0">
-      <div style="font-size:13px;font-weight:700;margin-bottom:12px">${title}
-        <span class="hint" style="font-weight:400;margin-left:6px">${hint}</span></div>
-      ${inner}
-    </div>`;
-  const fld = (label, inner, hint) => `
-    <div style="margin-bottom:12px"><label>${label}</label>${inner}
-      ${hint ? `<div class="hint" style="margin-top:3px">${hint}</div>` : ''}</div>`;
-  // 已配置的可选 Tab 加 ✓ 角标（一眼看出哪些增强块在生效）
+  // 无 hint 字段行：语义全靠 label + placeholder 自明
+  const fld = (label, inner) => `
+    <div style="margin-bottom:12px"><label class="fld" style="margin:0 0 5px">${label}</label>${inner}</div>`;
+  // 已保存的 Key 以紧凑 tag 展示在 label 旁（输入框一律留空 = 不修改）
+  const keyTag = (set, hint) => set ? ` <span class="tag off">已保存 ${esc(hint || '••••')}</span>` : '';
+  // 已配置的可选模型加 ✓ 角标（一眼看出哪些增强块在生效）
   const optBadge = (set) => set ? ' <span style="color:var(--ok-tx)">✓</span>' : '';
+  // Tab 面板容器（modelTab 模块级保持，rerender 不跳回第一个 Tab）
+  const pane = (key, body) => `<div data-mmpanel="${key}"${modelTab === key ? '' : ' style="display:none"'}>${body}</div>`;
   return `
-  <div class="subtabs" id="memModelTabs">
-    <button class="active" data-mmtab="base">VLM 与向量模型</button>
-    <button data-mmtab="qp">意图模型（可选）${optBadge(qpSet)}</button>
-    <button data-mmtab="rr">Rerank 模型（可选）${optBadge(rrSet)}</button>
+  <div class="tabs" id="memModelTabs">
+    <button class="${modelTab === 'vlm' ? 'active' : ''}" data-mmtab="vlm">提炼模型（VLM）</button>
+    <button class="${modelTab === 'emb' ? 'active' : ''}" data-mmtab="emb">向量模型（Embedding）</button>
+    <button class="${modelTab === 'qp' ? 'active' : ''}" data-mmtab="qp">意图模型${optBadge(qpSet)}</button>
+    <button class="${modelTab === 'rr' ? 'active' : ''}" data-mmtab="rr">Rerank${optBadge(rrSet)}</button>
   </div>
-  <div data-mmpanel="base">
-    <div class="row-2col" style="gap:16px;align-items:stretch">
-      ${panel('提炼主模型配置', 'vlm · 会话归档时提炼记忆', `
-        ${fld('服务商预设（填表助手，值可改）', `<select id="memProvider">
-          <option value="">— 选择预设 —</option>
-          ${Object.entries(PRESETS).map(([k, p]) => `<option value="${k}" ${model.provider === k ? 'selected' : ''}>${p.label}</option>`).join('')}
-        </select>`, '选择后只预填空字段，已填值不覆盖（同时预填右侧向量模型名）')}
-        ${fld('API 端点（api_base）', `<input type="text" id="memApiBase" value="${esc(model.apiBase || '')}" placeholder="https://…/v1">`, 'OpenAI 协议端点，与机器人对话用的厂商档案相互独立')}
-        ${fld(`API Key ${secretVal(model.apiKey) ? `<span class="hint">已保存 ${esc(secretVal(model.apiKey))}，留空不修改</span>` : ''}`, `<input type="password" id="memApiKey" value="" placeholder="${esc(PRESETS[model.provider]?.key_hint || 'sk-…（本地端点可留空）')}">`)}
-        ${fld('提炼模型（vlm）', `<input type="text" id="memVlm" value="${esc(model.vlmModel || '')}" placeholder="glm-4.7">`, '归档会话时提炼记忆的对话模型，可选更强档位')}
-      `)}
-      ${panel('向量模型配置', 'embedding · 向量化入库与召回', `
-        ${fld('向量模型（embedding）', `<input type="text" id="memEmb" value="${esc(model.embeddingModel || '')}" placeholder="embedding-3">`, '测试连接会真调一次验证')}
-        ${fld('向量端点（独立）', `<input type="text" id="memEmbBase" value="${esc(model.embeddingApiBase || '')}" placeholder="${esc(embBasePlaceholder)}">`, '跨厂商组合时单独指定（如主模型=glm + 向量=OpenAI 系）；留空沿用主端点')}
-        ${fld('向量 Key（独立）', `<input type="password" id="memEmbKey" value="" placeholder="${esc(embKeyPlaceholder)}">`, '与主 Key 相同时留空即可；两块凭证互不影响（留空 = 不修改）')}
-      `)}
+  ${pane('vlm', `
+    <div class="grid2" style="gap:12px 18px">
+      ${fld('服务商预设', `<select id="memProvider">
+        <option value="">— 选择预设 —</option>
+        ${Object.entries(PRESETS).map(([k, p]) => `<option value="${k}" ${model.provider === k ? 'selected' : ''}>${p.label}</option>`).join('')}
+      </select>`)}
+      ${fld('API 端点', `<input type="text" id="memApiBase" value="${esc(model.apiBase || '')}" placeholder="https://…/v1">`)}
+      ${fld(`API Key${keyTag(!!model.apiKey?.secretSet, secretVal(model.apiKey))}`, `<input type="password" id="memApiKey" value="" placeholder="${esc(model.apiKey?.secretSet ? '留空保持不变' : (PRESETS[model.provider]?.key_hint || 'sk-…（本地端点可留空）'))}">`)}
+      ${fld('模型名称', `<input type="text" id="memVlm" value="${esc(model.vlmModel || '')}" placeholder="glm-4.7">`)}
     </div>
-    <div class="row" style="margin-top:12px;align-items:end">
-      <div style="flex:1;min-width:260px"><label>服务端点（OpenViking server）</label><input type="text" id="memEndpoint" value="${esc(endpoint || DEFAULT_ENDPOINT)}" placeholder="${DEFAULT_ENDPOINT}">
-        <div class="hint" style="margin-top:3px">一般无须修改：一键安装自动回写；远程模式填外部服务地址</div></div>
+  `)}
+  ${pane('emb', `
+    <div class="grid3" style="gap:12px">
+      ${fld('模型名称', `<input type="text" id="memEmb" value="${esc(model.embeddingModel || '')}" placeholder="embedding-3">`)}
+      ${fld('独立端点', `<input type="text" id="memEmbBase" value="${esc(model.embeddingApiBase || '')}" placeholder="留空沿用主端点">`)}
+      ${fld(`独立 Key${keyTag(embOwn, embKeyHint)}`, `<input type="password" id="memEmbKey" value="" placeholder="${embOwn ? '留空保持不变' : '留空沿用主 Key'}">`)}
     </div>
-  </div>
-  <div data-mmpanel="qp" style="display:none">
-    ${panel('意图模型配置（query_planner）', '检索期意图分析 / 查询规划', `
-      ${fld('意图模型（query_planner）', `<input type="text" id="memQpModel" value="${esc(model.queryPlannerModel || '')}" placeholder="留空 = 不启用（自动沿用提炼模型）">`, '')}
-      ${fld('意图端点（独立）', `<input type="text" id="memQpBase" value="${esc(model.queryPlannerApiBase || '')}" placeholder="${esc(qpBasePlaceholder)}">`, '留空沿用主端点（典型场景 = 同厂商换轻量模型）；跨厂商组合时单独指定')}
-      ${fld('意图 Key（独立）', `<input type="password" id="memQpKey" value="" placeholder="${esc(qpKeyPlaceholder)}">`, '留空沿用主 Key；填写后按块独立（留空 = 不修改）')}
-    `)}
-    <div class="hint" style="margin-top:2px">意图模型属于检索增强可选项：只填模型名即可启用（端点/Key 自动沿用主块）；全部留空 = 关闭该增强，零副作用。</div>
-  </div>
-  <div data-mmpanel="rr" style="display:none">
-    ${panel('Rerank 模型配置（rerank）', '检索结果重排 · 提升召回精度', `
-      ${fld('Rerank 模型（rerank）', `<input type="text" id="memRrModel" value="${esc(model.rerankModel || '')}" placeholder="留空 = 不启用（纯向量召回）">`, '重排模型对召回结果按相关度重排序，显著提升检索精度。OpenAI 兼容协议（如硅基流动 Qwen/Qwen3-Reranker-8B、Jina、DashScope 兼容端点）')}
-      ${fld('Rerank 端点（完整 URL）', `<input type="text" id="memRrBase" value="${esc(model.rerankApiBase || '')}" placeholder="https://api.siliconflow.cn/v1/rerank">`, '注意：是<b>完整请求地址</b>（含 /rerank 路径），与主块「端点基址」语义不同，不做路径拼接')}
-      ${fld('Rerank Key（独立）', `<input type="password" id="memRrKey" value="" placeholder="${esc(rrKeyPlaceholder)}">`, '不沿用主 Key——Rerank 常是另一家厂商（如主块=智谱、Rerank=硅基流动），沿用会埋错凭证')}
-    `)}
-    <div class="hint" style="margin-top:2px">三件（模型 / 完整 URL 端点 / Key）<b>齐全才启用</b>——缺任何一件该段不生效（保持纯向量召回，零风险）；启用后 Rerank 调用失败也只自动回落向量检索，不影响可用性。</div>
-  </div>`;
+  `)}
+  ${pane('qp', `
+    <div class="grid3" style="gap:12px">
+      ${fld('模型名称', `<input type="text" id="memQpModel" value="${esc(model.queryPlannerModel || '')}" placeholder="留空不启用">`)}
+      ${fld('独立端点', `<input type="text" id="memQpBase" value="${esc(model.queryPlannerApiBase || '')}" placeholder="留空沿用主端点">`)}
+      ${fld(`独立 Key${keyTag(qpOwn, qpKeyHint)}`, `<input type="password" id="memQpKey" value="" placeholder="${qpOwn ? '留空保持不变' : '留空沿用主 Key'}">`)}
+    </div>
+  `)}
+  ${pane('rr', `
+    <div class="grid3" style="gap:12px">
+      ${fld('模型名称', `<input type="text" id="memRrModel" value="${esc(model.rerankModel || '')}" placeholder="留空不启用">`)}
+      ${fld('完整接口 URL', `<input type="text" id="memRrBase" value="${esc(model.rerankApiBase || '')}" placeholder="https://api.siliconflow.cn/v1/rerank">`)}
+      ${fld(`独立 Key${keyTag(rrOwn, rrKeyHint)}`, `<input type="password" id="memRrKey" value="" placeholder="${rrOwn ? '留空保持不变' : '独立 Key（不沿用主 Key）'}">`)}
+    </div>
+    <div class="mini-note" style="margin-top:2px">三项齐全才生效（缺任一保持纯向量召回，零风险）；端点为完整请求地址（含 /rerank 路径），不拼接主端点。调用失败自动回落向量检索。</div>
+    ${rrSet ? `<div style="margin-top:12px"><button class="btn sm" id="memRrDisable" title="清空三件 Rerank 配置并停用：检索回落为纯向量召回">⛔ 不启用 Rerank</button></div>` : ''}
+  `)}
+  <details class="adv" style="margin-top:12px"><summary>高级：服务端点（OpenViking server，一般无须修改）</summary>
+    <div class="adv-body" style="padding-top:8px">
+      <input type="text" id="memEndpoint" value="${esc(endpoint || DEFAULT_ENDPOINT)}" placeholder="${DEFAULT_ENDPOINT}">
+      <div class="mini-note" style="margin-top:6px">一键安装自动回写；远程模式填外部服务地址。</div>
+    </div>
+  </details>`;
 }
 
-/** 绑定模型表单交互（预设联动 / 测试连接双绿 / 保存 + P1 立即生效）。isWizard 只影响保存后的
+/** 绑定模型表单交互（预设联动 / 测试连接 / 保存 + P1 立即生效）。isWizard 只影响保存后的
  *  提示文案；canApply（已安装视图）= 保存后检测到模型变更时提供「立即生效」 */
 function bindModelForm(isWizard, canApply) {
-  // 模型配置三 Tab 切换（VLM与向量 | 意图模型 | Rerank）：纯前端显隐，跨 Tab 字段保存时统一读取
+  // 模型配置四 Tab 切换（VLM | 向量 | 意图 | Rerank）：纯前端显隐，跨 Tab 字段保存时统一读取
   document.querySelectorAll('#memModelTabs [data-mmtab]').forEach((b) => {
     b.onclick = () => {
+      modelTab = b.dataset.mmtab;
       document.querySelectorAll('#memModelTabs [data-mmtab]').forEach((x) => x.classList.toggle('active', x === b));
-      const t = b.dataset.mmtab;
-      document.querySelectorAll('[data-mmpanel]').forEach((p) => { p.style.display = p.dataset.mmpanel === t ? '' : 'none'; });
+      document.querySelectorAll('[data-mmpanel]').forEach((p) => { p.style.display = p.dataset.mmpanel === modelTab ? '' : 'none'; });
     };
   });
   // 预设联动：只预填主块空字段（已手填的值不覆盖；向量块留空沿用——跨厂商组合才手填）
@@ -270,12 +258,42 @@ function bindModelForm(isWizard, canApply) {
     if (!$('#memEmb').value.trim()) $('#memEmb').value = p.embedding_model;
     $('#memApiKey').placeholder = p.key_hint || 'sk-…';
   };
+  // 不启用 Rerank（显式停用入口）：确认后清空三件配置 → saveDoc；已安装视图续问「立即生效」
+  const rrDisableBtn = $('#memRrDisable');
+  if (rrDisableBtn) rrDisableBtn.onclick = async () => {
+    if (!(await confirmDialog({
+      title: '不启用 Rerank',
+      message: `停用后检索回落为<b>纯向量召回</b>，不影响提炼 / 向量 / 意图模型；三件 Rerank 配置将被清空（随时可重新填写启用）。${canApply ? '<br><br>需<b>重渲染配置并重启</b>记忆服务才会实际生效，停用后可再选「立即生效」。' : ''}`,
+      confirmText: '不启用',
+      danger: true,
+    }))) return;
+    if (!S.doc.memory || typeof S.doc.memory !== 'object') return;
+    const memModel = S.doc.memory.model;
+    if (memModel && typeof memModel === 'object') {
+      delete memModel.rerank_model;
+      delete memModel.rerank_api_base;
+      delete memModel.rerank_api_key;
+    }
+    if (!await saveDoc()) return;
+    hooks.rerender(); // 字段与 ✓ 角标即时刷新（确认弹窗挂在 body，不受页面重渲染影响）
+    if (canApply) {
+      const ok = await confirmDialog({
+        title: '使配置立即生效',
+        message: 'Rerank 已停用（配置已保存）。<br><br>记忆服务需<b>重新渲染配置并重启</b>才能应用。立即生效？',
+        confirmText: '立即生效',
+      });
+      if (ok) { await startPipeline('/api/memory/apply', '正在应用新配置（重渲染 → 重启服务 → 校验插件），本页实时显示进度')(); return; }
+      toast('已停用 Rerank。稍后点「检查修复」即可应用');
+    } else {
+      toast('已停用 Rerank');
+    }
+  };
   // 测试连接：表单现值直测（不落盘）——向量块留空回退主块现值，与渲染 ov.conf 同口径；
-  // 意图/Rerank 为可选报告项（真调一次但不计入双绿门禁：主配置可用性不因可选块失败而受阻）
+  // 意图/Rerank 为可选报告项（真调一次但不计入门禁：主配置可用性不因可选块失败而受阻）
   $('#memTest').onclick = async () => {
     const btn = $('#memTest');
     btn.disabled = true;
-    $('#memTestResult').textContent = '测试中（真实调用 embedding + 提炼模型各一次，可选块一并探测）…';
+    $('#memTestResult').textContent = '测试中…（真实调用各模型一次）';
     $('#memTestReport').style.display = 'none';
     try {
       const r = await api('POST', '/api/memory/test-connection', {
@@ -294,7 +312,7 @@ function bindModelForm(isWizard, canApply) {
       });
       const line = (name, c) => `${c.ok ? '✅' : '❌'} ${name}：${c.detail}`;
       $('#memTestResult').innerHTML = r.ok
-        ? '<span class="tag ok">双绿通过</span> 可以保存' + (isWizard ? '并一键安装' : '') + '（可选块结果见下）'
+        ? '<span class="tag ok">通过</span> 可以保存' + (isWizard ? '并一键安装' : '') + '（可选块结果见下）'
         : '<span class="tag err">未通过</span> 请按下方报告修正';
       $('#memTestReport').style.display = '';
       $('#memTestReport').textContent = [
@@ -375,7 +393,7 @@ function bindModelForm(isWizard, canApply) {
     const rrPartial = !!((newRrModel || newRrBase || rawRrKey) && !rrComplete);
     if (!await saveDoc()) return;
     // Rerank 半填提示（并入各分支文案——toast 单元素覆盖，分开弹会互吃）
-    const rrWarn = rrPartial ? '⚠ Rerank 三件（模型/完整URL端点/Key）需齐全才启用，当前将不生效。' : '';
+    const rrWarn = rrPartial ? '⚠ Rerank 三项（模型/完整URL/Key）需齐全才启用，当前将不生效。' : '';
     if (isWizard) {
       // 保存即解锁「⚡ 一键安装」：重渲染让 modelSaved 重新计算（不让用户对着灰按钮困惑到刷新）
       toast(rrWarn + '模型配置已保存——「⚡ 一键安装」已解锁', rrPartial);
@@ -386,7 +404,7 @@ function bindModelForm(isWizard, canApply) {
       const ok = await confirmDialog({
         title: '使新配置立即生效',
         message: '模型配置已保存。<br><br>记忆服务需<b>重新渲染配置并重启</b>才能应用新模型（运行中的进程不会热加载）。'
-          + (rrPartial ? '<br><br>⚠ Rerank 三件（模型/完整URL端点/Key）需齐全才启用，当前将不生效。' : '')
+          + (rrPartial ? '<br><br>⚠ Rerank 三项（模型/完整URL/Key）需齐全才启用，当前将不生效。' : '')
           + '<br><br>立即生效？',
         confirmText: '立即生效',
       });
@@ -401,7 +419,7 @@ function bindModelForm(isWizard, canApply) {
   };
 }
 
-// ============ 安装流水线（双 Tab1 共用：水平 stepper + 轮询 + 进页恢复） ============
+// ============ 安装流水线（Tab1 共用：水平 stepper + 轮询 + 进页恢复） ============
 
 /** 模块级轮询句柄：rerender 不产生重复 interval（旧闭包继续刷新 DOM，gate 以最新渲染为准） */
 let installTimer = null;
@@ -420,7 +438,7 @@ function installStepsHtml(steps) {
           : `<span style="width:20px;height:20px;border-radius:50%;border:1.5px solid var(--muted);color:var(--muted);display:inline-flex;align-items:center;justify-content:center;font-size:11px;flex:0 0 auto">${i + 1}</span>`;
     const fallback = ({ pending: '等待中', running: '执行中…', done: '完成', skipped: '已就绪（跳过）' })[s.status] || '';
     const sub = esc(s.detail || fallback);
-    return `<div style="flex:1;min-width:0;background:var(--off-bg);border-radius:10px;padding:9px 11px">
+    return `<div style="flex:1;min-width:0;background:var(--sunk);border-radius:10px;padding:9px 11px">
       <div style="display:flex;align-items:center;gap:7px">${badge}<b style="font-size:12px;line-height:1.35">${esc(s.title)}</b></div>
       <div class="hint" style="margin-top:5px;font-size:11px;line-height:1.5;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical" title="${esc(s.detail || '')}">${sub || '&nbsp;'}</div>
     </div>`;
@@ -428,8 +446,8 @@ function installStepsHtml(steps) {
   return `<div style="display:flex;gap:6px;align-items:stretch;margin-top:12px">${steps.map(chip).join('<span class="hint" style="align-self:center;flex:0 0 auto">→</span>')}</div>`;
 }
 
-/** 安装状态渲染（P0：慢启动时「拉起/拉起受管服务」步骤保持 running 并实时显示「已等 N 秒」，
- *  不出现红叉——后端转后台续等，就绪自动续跑后续步骤） */
+/** 安装状态渲染（慢启动时「拉起受管服务」步骤保持 running 并实时显示「已等 N 秒」，
+ *  不出现红叉——后端转后台续等，就绪自动续跑后续步骤）。svcOff 时按钮保持禁用 */
 function renderInstallState(ist) {
   const box = $('#memInstallSteps');
   if (box) box.innerHTML = installStepsHtml(ist.steps);
@@ -439,12 +457,12 @@ function renderInstallState(ist) {
   if (hintEl) hintEl.innerHTML = ist.running ? `${kindTxt}执行中…`
     : failed ? `<span style="color:var(--warn-tx)">「${esc(failed.title)}」失败：${esc(failed.detail || '')}——修正后可重跑（已就绪步骤自动跳过）</span>`
     : ist.finishedAt ? (ist.kind === 'start'
-      ? '<span class="tag ok">启动完成</span> 服务已就绪、记忆插件已接入——LCB 接管的完整记忆链路即刻生效'
+      ? '<span class="tag ok">启动完成</span> 服务已就绪、记忆插件已接入'
       : '<span class="tag ok">全部就绪</span> 配置已回写（endpoint / mode=embedded），机器人记忆即刻生效')
     : '';
   const btn = $('#memInstall');
-  if (btn) btn.disabled = !!ist.running || installGateFn();
-  ['memStart', 'memStop', 'memRefresh'].forEach((id) => { const b = $('#' + id); if (b) b.disabled = !!ist.running; });
+  if (btn) btn.disabled = !!ist.running || svcOff || installGateFn();
+  ['memStart', 'memStop', 'memRefresh'].forEach((id) => { const b = $('#' + id); if (b) b.disabled = !!ist.running || svcOff; });
 }
 
 const pollInstall = async () => {
@@ -480,8 +498,7 @@ function bindInstallActions(gate) {
   installGateFn = gate;
   const installBtn = $('#memInstall');
   if (installBtn) installBtn.onclick = startPipeline('/api/memory/install', '安装流水线已启动（后台执行，本页实时显示进度）');
-  // 启动服务：LCB 接管式启动流水线（检查 → 拉起探活 → 接入插件），同款 stepper 实时进度——
-  // 结束即完整接管态，无须再点「检查修复」补插件
+  // 启动服务：LCB 接管式启动流水线（检查 → 拉起探活 → 接入插件），同款 stepper 实时进度
   const startBtn = $('#memStart');
   if (startBtn) startBtn.onclick = startPipeline('/api/memory/start', '启动流水线已开始（检查 → 拉起 → 接入插件，本页实时显示进度）');
   // 进页恢复（切页回来 / 安装刚结束）：在跑则继续轮询，刚结束则展示结果
@@ -496,12 +513,12 @@ function bindInstallActions(gate) {
 // ============ 主渲染 ============
 
 export async function renderMemory(el) {
-  el.innerHTML = '<div class="card"><h3>记忆增强</h3><div class="br-spin-sm"></div><div class="hint">正在读取记忆服务状态…</div></div>';
+  el.innerHTML = '<div class="panel"><div class="panel-body"><div class="br-spin-sm"></div><div class="hint">正在读取记忆服务状态…</div></div></div>';
   let st;
   try {
     st = await api('GET', '/api/memory/status');
   } catch (e) {
-    el.innerHTML = `<div class="card"><h3>记忆增强</h3><div class="hint">状态读取失败：${esc(e.message)}</div></div>`;
+    el.innerHTML = `<div class="panel"><div class="panel-body"><div class="banner err"><span>状态读取失败：${esc(e.message)}</span></div></div></div>`;
     return;
   }
   // 用户快照（Tab2 数据 + 红点判定）；失败按 null（Tab2 内可重试），不阻塞 Tab1
@@ -517,7 +534,7 @@ export async function renderMemory(el) {
   const showWizard = !svcInstalled && !svcOk && !remoteConfigured;
   const authInitNeeded = !!usersSnapshot?.authInitNeeded;
 
-  el.innerHTML = `${pageIntro}${tabBarHtml(authInitNeeded)}<div id="memTabBody"></div>`;
+  el.innerHTML = `${tabBarHtml(authInitNeeded)}<div id="memTabBody"></div>`;
   bindTabBar();
   const body = $('#memTabBody');
   if (activeTab === 'users') return renderUsersTab(body, { st, m });
@@ -528,47 +545,48 @@ export async function renderMemory(el) {
 // ============ Tab1 · 未安装向导 ============
 
 function renderWizard(el, { m, model, modelSaved }) {
+  svcOff = false;
   const epVal = (m.endpoint && m.endpoint !== DEFAULT_ENDPOINT) ? m.endpoint : '';
   el.innerHTML = `
-  <div class="card">
-    <div style="display:flex;align-items:center;gap:10px">
-      <h3 style="margin:0">开始使用记忆增强</h3>
-      <span style="flex:1"></span>
-      <button class="btn primary sm" id="memInstall" ${modelSaved ? '' : 'disabled'} title="${modelSaved ? '自动完成安装与配置（检测/安装 uv → 服务 → 配置 → 拉起 → 插件）' : '请先在下方「模型配置」卡填写并保存（安装生成服务配置需要模型三件套）'}">⚡ 一键安装</button>
-    </div>
-    <div style="background:var(--primary-weak);border-radius:10px;padding:14px 16px">
-      <b>未安装 OpenViking 服务</b>
-      <div class="hint" style="margin-top:4px;line-height:1.7">点右上「⚡ 一键安装」自动完成安装与配置（检测/安装 uv 运行时 → 安装 OpenViking 服务 → 生成配置 → 拉起服务 → 接入记忆插件）。全程无须终端；已就绪部件自动跳过，可重复执行。安装完成后到「用户与密钥」Tab 一键初始化网页/机器人密钥。</div>
-      ${modelSaved ? '' : `<div class="hint" style="margin-top:8px;color:var(--warn-tx)">⚠ 请先在下方「模型配置」填表并保存——安装需要用模型三件套（API 端点 / 提炼模型 / 向量模型）生成服务配置。</div>`}
-    </div>
-    <div id="memInstallSteps">${installStepsHtml(IDLE_STEPS)}</div>
-    <div id="memInstallHint" class="hint" style="margin-top:8px"></div>
-  </div>
-
-  <div class="card">
-    <div style="display:flex;align-items:center;gap:10px">
-      <h3 style="margin:0">模型配置（安装前置）</h3>
-      <span style="flex:1"></span>
-      <button class="btn sm" id="memTest">测试连接</button>
-      <button class="btn sm primary" id="memSaveModel">保存配置</button>
-    </div>
-    <div class="desc" style="margin-top:6px">记忆的<b>提炼（vlm）与向量化（embedding）</b>走 OpenAI 协议端点；「意图模型 / Rerank 模型」为可选检索增强，不配置不影响使用。</div>
-    ${modelFormHtml(model, m.endpoint)}
-    <div id="memTestResult" class="hint" style="margin-top:8px"></div>
-    <pre class="report" id="memTestReport" style="display:none;margin-top:6px"></pre>
-  </div>
-
-  <div class="card">
-    <details><summary class="hint">已有外部 OpenViking 服务？填写远程端点（不在本机安装）</summary>
-      <div style="margin-top:10px">
-        <div class="row" style="align-items:end">
-          <div><label>服务端点（OpenViking server）</label><input type="text" id="memRemoteEp" value="${esc(epVal)}" placeholder="http://192.168.x.x:1933"></div>
-          <div class="btn-wrap"><button class="btn" id="memRemoteSave">保存并切换</button></div>
-        </div>
-        <div class="hint" style="margin-top:6px">保存后本页改为管理该外部服务（探活 + 模型配置，不接管其进程）。</div>
+  <div class="panel">
+    <header class="panel-head">
+      <h3>开始使用</h3>
+      <span class="panel-sub">${modelSaved ? '模型配置已就绪——点右上「⚡ 一键安装」自动完成安装与接入' : '先在下方填写并保存模型配置，再一键安装'}</span>
+      <div class="panel-actions">
+        <button class="btn sm primary" id="memInstall" ${modelSaved ? '' : 'disabled'} title="${modelSaved ? '自动完成安装与配置（检测/安装 uv → 服务 → 配置 → 拉起 → 插件）' : '请先在下方「模型配置」填写并保存（安装需要模型三件套）'}">⚡ 一键安装</button>
       </div>
-    </details>
-    <details style="margin-top:10px"><summary class="hint">高级：手动安装指引与常见问题（一键安装失败时的兜底路径）</summary>
+    </header>
+    <div class="panel-body">
+      <div id="memInstallSteps">${installStepsHtml(IDLE_STEPS)}</div>
+      <div id="memInstallHint" class="hint" style="margin-top:8px"></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <header class="panel-head"><h3>模型配置</h3>
+      <span class="panel-sub">提炼与向量走 OpenAI 协议端点；意图 / Rerank 为可选增强</span>
+      <div class="panel-actions">
+        <button class="btn sm" id="memTest">测试连接</button>
+        <button class="btn sm primary" id="memSaveModel">保存配置</button>
+      </div></header>
+    <div class="panel-body">
+      ${modelFormHtml(model, m.endpoint)}
+      <div id="memTestResult" class="hint" style="margin-top:8px"></div>
+      <pre class="report" id="memTestReport" style="display:none;margin-top:6px"></pre>
+    </div>
+  </div>
+
+  <details class="adv" style="margin-bottom:10px"><summary>已有外部 OpenViking 服务？接入远程端点</summary>
+    <div class="adv-body">
+      <div class="row" style="align-items:end">
+        <div><label class="fld">服务端点</label><input type="text" id="memRemoteEp" value="${esc(epVal)}" placeholder="http://192.168.x.x:1933"></div>
+        <div class="btn-wrap"><button class="btn" id="memRemoteSave">保存并切换</button></div>
+      </div>
+      <div class="mini-note" style="margin-top:6px">保存后本页改为管理该外部服务（探活 + 模型配置，不接管其进程）。</div>
+    </div>
+  </details>
+  <details class="adv" style="margin-bottom:16px"><summary>高级：手动安装指引与常见问题（一键安装失败时的兜底路径）</summary>
+    <div class="adv-body">
       <pre class="report" style="margin-top:8px">① 安装并启动 OpenViking 服务（本机）：
     uv tool install openviking
     openviking-server init        # 初始化配置（含模型）
@@ -579,13 +597,13 @@ function renderWizard(el, { m, model, modelSaved }) {
     claude plugin install openviking-memory@openviking
 
 ③ 回到本页：保存模型配置 → 一键安装 → 「用户与密钥」一键初始化</pre>
-      <div class="hint" style="margin-top:8px;line-height:1.9">常见问题：
-· 启动失败 / 服务异常 → 点「一键检查 / 修复」重跑流水线（已就绪步骤自动跳过，不覆盖现有数据）；首装冷启动可能超过 1 分钟，流水线会转为后台等待并实时显示秒数，无需反复重试
-· 鉴权失败 → 到「用户与密钥」Tab 一键初始化（api_key 模式下网页/机器人各需一把用户密钥）
-· 支持哪些模型 → 任意 OpenAI 协议端点（智谱 / 方舟 / 中转 / Ollama 本地）；提炼与向量可分别指定
-· 修改端口 → 模型配置里的「服务端点」；一键安装会自动避开占用端口</div>
-    </details>
-  </div>`;
+      <div class="mini-note" style="margin-top:8px;line-height:1.9">常见问题：
+· 启动失败 / 服务异常 → 「检查修复」重跑流水线（已就绪步骤自动跳过）；首装冷启动可能超 1 分钟，流水线会转后台等待并实时显示秒数
+· 鉴权失败 → 「用户与密钥」一键初始化
+· 模型支持任意 OpenAI 协议端点（智谱 / 方舟 / 中转 / Ollama 本地），提炼与向量可分别指定 · <a href="${DOC_URL}" target="_blank" rel="noreferrer">查看文档 ↗</a>
+· 端口修改 → 「高级：服务端点」；一键安装会自动避开占用端口</div>
+    </div>
+  </details>`;
 
   bindModelForm(true, false);
   bindInstallActions(() => !modelSaved);
@@ -607,94 +625,83 @@ function renderInstalled(el, { st, m, model, inst, state, meta, remoteConfigured
   const endpoint = m.endpoint || DEFAULT_ENDPOINT;
   const authNote = st.authNote;
   const off = !m.enabled;
+  svcOff = off; // 开关关闭时禁用服务操作按钮（renderInstallState 与之求或）
 
-  // 状态行主文案 + 补充说明（running 一行收尾；其余态独立说明行带 detail + 行动建议）
-  const statusSub = state === 'running' ? 'OpenViking 服务运行正常，记忆召回与归档已就绪'
-    : state === 'stopped' ? '服务已安装，进程未运行——点右上「▶ 启动服务」一键拉起（自动检查配置 → 拉起探活 → 接入插件）'
-      : '';
-  // 鉴权失败态优先引导「用户与密钥」Tab（api_key 模式下 401 的正确解法是初始化用户密钥，而非改模型配置）
-  const statusDetail = state === 'running' || state === 'stopped' ? ''
-    : `${esc(st.health?.detail || '探活失败')}${REASON_HINT[st.health?.reason] ? `<br>➜ ${REASON_HINT[st.health.reason]}` : ''}`;
-  const goUsersBtn = (state === 'auth' || authInitNeeded)
-    ? '<button class="btn sm" id="memGoUsers" style="margin-top:8px">去 用户与密钥 →</button>' : '';
+  // 异常 / 未就绪才出提示条；running 一行不赘（状态 tag 已说明）
+  const needUsers = state === 'auth' || authInitNeeded;
+  let bannerHtml = '';
+  if (state !== 'running') {
+    if (state === 'stopped' || state === 'not-installed') {
+      bannerHtml = `<div class="banner warn" style="margin-bottom:12px"><span>${state === 'stopped' ? '服务进程未运行——点右上「▶ 启动服务」一键拉起。' : '服务尚未安装——填好下方模型配置后可「检查修复」安装。'}</span></div>`;
+    } else {
+      const hint = REASON_HINT[st.health?.reason];
+      bannerHtml = `<div class="banner err" style="margin-bottom:12px"><span>${esc(st.health?.detail || meta.label)}${hint ? `<br>➜ ${esc(hint)}` : ''}</span></div>`;
+    }
+  }
+  if (authInitNeeded && state !== 'auth') {
+    bannerHtml += `<div class="banner warn" style="margin-bottom:12px"><span>🔑 网页端用户未创建（api_key 模式），浏览器打开记忆空间会 401——到「用户与密钥」一键初始化。</span></div>`;
+  }
+  const goUsersBtn = needUsers ? '<button class="btn sm" id="memGoUsers" style="margin-bottom:12px">去 用户与密钥 →</button>' : '';
 
-  // 信息网格：只渲染「有值」的列（隐藏字段不占列位）；运行方式用 mode 推导（embedded=LCB 受管安装）
-  // 网格固定 3 列（一行 3 项；auto-fit 会在宽屏挤成 6 列）；地址列不跨列，长 URL 列内省略号截断防撑破；插件列值整体 nowrap 防拆行
+  // 信息网格：只渲染「有值」的列；sunk 浅底分区（与全站设计系统一致）
   const cells = [
     infoCell('globe', '服务地址', `<span style="white-space:nowrap;display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%"><code style="font-size:11.5px;min-width:0;overflow:hidden;text-overflow:ellipsis">${esc(endpoint)}</code><button class="btn sm" id="memCopy" title="复制服务地址" style="padding:2px 9px;flex:0 0 auto">⧉</button>${remoteConfigured ? '<span class="hint">远程</span>' : ''}</span>`),
     ...(state === 'running' && ver ? [infoCell('box', '版本', `v${esc(ver)}`)] : []),
     infoCell('server', '运行方式', m.mode === 'embedded'
       ? `LCB 受管${inst.managedRunning ? '' : ' <span class="hint">（未运行）</span>'}`
-      : `外部自管 <span class="hint">非 LCB 拉起</span>`),
-    // 运行时间不单独占格：上面「启动自举」已带（主人反馈 #2）
-    // 随 LCB 启动的自动拉起结果：成功只作留痕，失败把「手动开启指引」摆到状态区
-    // （自举失败不阻断 LCB，用户必须能从页面一眼看到该去哪手动起）
+      : '外部自管'),
     ...(inst.autoStart ? [infoCell('clock', '启动自举', inst.autoStart.ready
       ? `<span style="color:var(--ok-tx);font-weight:600">✓</span> 随 LCB 自动拉起 <span class="hint">${esc(fmtSince(inst.autoStart.at))}</span>`
-      : `<span style="color:var(--warn-tx);font-weight:600">⚠ 未就绪</span> <span class="hint" title="${esc(inst.autoStart.hint || '')}">${esc(inst.autoStart.detail)}</span>`
-        + `${inst.autoStart.hint ? `<div class="hint" style="margin-top:2px">手动开启：${esc(inst.autoStart.hint)}</div>` : ''}`)] : []),
+      : `<span style="color:var(--warn-tx);font-weight:600">⚠ 未就绪</span><span class="hint" title="${esc(inst.autoStart.detail || '')}${inst.autoStart.hint ? `。手动开启：${esc(inst.autoStart.hint)}` : ''}">详情</span>`)] : []),
     ...(st.health?.authMode ? [infoCell('server', '鉴权模式', `${esc(st.health.authMode)}${authNote ? ` <span class="hint" title="${esc(authNote)}">ⓘ</span>` : ''}`)] : []),
     infoCell('spark', '记忆插件', (st.plugin?.found
       ? `<span style="white-space:nowrap;display:inline-flex;align-items:center;gap:6px"><span style="color:var(--ok-tx);font-weight:600">✓</span><code>${esc(st.plugin.name)}</code>${st.plugin.version ? `<span class="hint">v${esc(st.plugin.version)}</span>` : ''}${st.plugin.source && PLUGIN_SOURCE_LABEL[st.plugin.source] ? `<span class="hint" title="实际加载渠道：与机器人任务装配一致">${esc(PLUGIN_SOURCE_LABEL[st.plugin.source])}</span>` : ''}</span>`
-      : '<span style="color:var(--warn-tx);font-weight:600">○ 未安装</span><span class="hint">「检查修复」可补装</span>') + clientConfBadge(st.plugin)),
+      : '<span style="color:var(--warn-tx);font-weight:600">未安装</span><span class="hint">「检查修复」可补装</span>') + clientConfBadge(st.plugin)),
   ];
 
-  // 卡标题右按钮组：主行动随状态切换（启动/停止），刷新与检查修复常驻
+  // 卡头按钮组：主行动随状态切换（启动/停止），刷新与检查修复常驻
   // 检查/修复门禁与向导一键安装同口径：受管 conf 缺失（= 重跑会走首装生成 ov.conf）且模型
-  // 三件套未保存时禁用——把「缺模型」挡在点击之前，而不是让用户在「生成服务配置」步骤撞失败
+  // 三件套未保存时禁用——把「缺模型」挡在点击之前
   const needModelFirst = !inst.confFound && !modelSavedCheck(model);
-  const repairBtn = `<button class="btn sm" id="memInstall" title="${needModelFirst
-    ? '受管服务配置缺失，生成配置需要模型三件套——请先在下方「模型配置」卡填写并保存'
+  const repairBtn = `<button class="btn sm" id="memInstall" ${off ? 'disabled' : ''} title="${needModelFirst
+    ? '受管服务配置缺失，生成配置需要模型三件套——请先在下方「模型配置」填写并保存'
     : '重跑安装流水线（已就绪部件自动跳过）'}">检查修复</button>`;
-  const refreshBtn = '<button class="btn sm" id="memRefresh" title="重新探活">↻ 刷新</button>';
+  const refreshBtn = `<button class="btn sm" id="memRefresh" title="重新探活" ${off ? 'disabled' : ''}>↻ 刷新</button>`;
   const actionBtns = state === 'stopped'
-    ? `${repairBtn} ${refreshBtn} <button class="btn sm primary" id="memStart">▶ 启动服务</button>`
+    ? `${repairBtn} ${refreshBtn} <button class="btn sm primary" id="memStart" ${off ? 'disabled' : ''}>▶ 启动服务</button>`
     : state === 'running'
-      ? `${repairBtn} ${refreshBtn}${inst.managedRunning ? ' <button class="btn sm danger" id="memStop" title="停止 LCB 受管服务">⏹ 停止</button>' : ''}`
+      ? `${repairBtn} ${refreshBtn}${inst.managedRunning ? ` <button class="btn sm danger" id="memStop" title="停止 LCB 受管服务" ${off ? 'disabled' : ''}>⏹ 停止</button>` : ''}`
       : `${repairBtn} ${refreshBtn}`;
 
   el.innerHTML = `
-  <div class="card">
-    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+  <div class="panel">
+    <header class="panel-head">
       <label class="switch"><input type="checkbox" id="memEnabled" ${m.enabled ? 'checked' : ''}><span class="track"></span></label>
       <span class="switch-label" style="font-weight:600">启用长期记忆</span>
-      <span style="flex:1"></span>
-      <span class="tag ${meta.cls}" title="${esc(shortPath(inst.serverBin || ''))}">${meta.label}${state === 'running' && ver ? ` · v${esc(ver)}` : ''}</span>
-    </div>
-    <div class="desc" style="margin:10px 0 0">关闭后 LCB 行为与未安装完全一致。</div>
-  </div>
-  ${off ? '<div class="hint" style="margin:0 0 12px;padding:9px 14px;background:var(--warn-bg);color:var(--warn-tx);border-radius:10px">⏸ 记忆增强已停用——下方仅供查看，打开顶部开关后可管理服务与配置。</div><div class="block-disabled">' : ''}
-  <div class="card">
-    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <h3 style="margin:0">服务状态</h3>
-      <span style="flex:1"></span>
-      ${actionBtns}
-    </div>
-    <div style="background:${meta.bg};border-radius:12px;padding:16px 18px;margin-top:12px">
-      <div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap">
-        <span style="width:9px;height:9px;border-radius:50%;background:var(--${meta.cls}-tx);flex:0 0 auto"></span>
-        <span style="font-size:15px;font-weight:700;color:var(--${meta.cls}-tx)">${meta.label}</span>
-        ${statusSub ? `<span class="hint">— ${statusSub}</span>` : ''}
-      </div>
-      ${statusDetail ? `<div class="hint" style="margin-top:9px;line-height:1.8">${statusDetail}</div>` : ''}
+      <span class="dot ${meta.cls === 'ok' ? 'ok' : meta.cls === 'err' ? 'err' : 'off'}" title="${esc(shortPath(inst.serverBin || ''))}"></span>
+      <span class="tag ${meta.cls}">${meta.label}${state === 'running' && ver ? ` · v${esc(ver)}` : ''}</span>
+      <div class="panel-actions">${actionBtns}</div>
+    </header>
+    <div class="panel-body" style="padding-top:12px">
+      ${bannerHtml}
       ${goUsersBtn}
-      <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-auto-flow:dense;gap:16px 22px;margin-top:16px">${cells.join('')}</div>
+      <div class="metric-grid" style="background:var(--sunk);border:1px solid var(--border);border-radius:10px;padding:14px 16px">${cells.join('')}</div>
+      <div id="memInstallSteps"></div>
+      <div id="memInstallHint" class="hint" style="margin-top:8px"></div>
     </div>
-    ${authInitNeeded ? `<div class="hint" style="margin-top:10px;padding:9px 14px;background:var(--warn-bg);color:var(--warn-tx);border-radius:10px">🔑 待初始化鉴权：服务为 api_key 模式但网页端用户尚未创建——浏览器打开记忆空间会 401。到「用户与密钥」Tab 点「一键初始化」即可。</div>` : ''}
-    <div id="memInstallSteps"></div>
-    <div id="memInstallHint" class="hint" style="margin-top:8px"></div>
   </div>
-  <div class="card">
-    <div style="display:flex;align-items:center;gap:10px">
-      <h3 style="margin:0">模型配置</h3>
-      <span style="flex:1"></span>
-      <button class="btn sm" id="memTest">测试连接</button>
-      <button class="btn sm primary" id="memSaveModel">保存配置</button>
+  ${off ? '<div class="block-disabled">' : ''}
+  <div class="panel">
+    <header class="panel-head"><h3>模型配置</h3>
+      <div class="panel-actions">
+        <button class="btn sm" id="memTest">测试连接</button>
+        <button class="btn sm primary" id="memSaveModel">保存配置</button>
+      </div></header>
+    <div class="panel-body">
+      ${modelFormHtml(model, m.endpoint)}
+      <div id="memTestResult" class="hint" style="margin-top:8px"></div>
+      <pre class="report" id="memTestReport" style="display:none;margin-top:6px"></pre>
     </div>
-    <div class="desc" style="margin-top:6px">记忆的<b>提炼（vlm）与向量化（embedding）</b>走 OpenAI 协议端点，默认向量块沿用主块；「意图模型 / Rerank 模型」为可选检索增强，不配置不影响使用。</div>
-    ${modelFormHtml(model, m.endpoint)}
-    <div id="memTestResult" class="hint" style="margin-top:8px"></div>
-    <pre class="report" id="memTestReport" style="display:none;margin-top:6px"></pre>
   </div>
   ${off ? '</div>' : ''}`;
 
@@ -704,13 +711,13 @@ function renderInstalled(el, { st, m, model, inst, state, meta, remoteConfigured
     if (next) {
       const blockers = [];
       if (!st.health?.healthy) {
-        blockers.push(`OpenViking 服务不可达：${esc(st.health?.detail || '未知原因')}${state === 'stopped' ? '——开启后可在「服务状态」卡点「▶ 启动服务」拉起' : ''}`);
+        blockers.push(`OpenViking 服务不可达：${esc(st.health?.detail || '未知原因')}${state === 'stopped' ? '——开启后可在「服务状态」点「▶ 启动服务」拉起' : ''}`);
       }
-      if (!st.plugin?.found) blockers.push('记忆插件未安装——开启后可在「服务状态」卡点「一键检查 / 修复」补装');
-      if (authInitNeeded) blockers.push('网页端用户未创建（待初始化鉴权）——开启后到「用户与密钥」Tab 一键初始化');
+      if (!st.plugin?.found) blockers.push('记忆插件未安装——开启后点「检查修复」补装');
+      if (authInitNeeded) blockers.push('网页端用户未创建——开启后到「用户与密钥」一键初始化');
       const warnTxt = blockers.length
         ? `开启前请注意：<br>· ${blockers.join('<br>· ')}<br><br>仍可开启（保存配置，日志会在每条消息给出指引），确认继续？`
-        : '开启后每个机器人的每条消息将自动：注入记忆召回（hooks）+ 按命名空间隔离读写。确认开启？';
+        : '开启后机器人每条消息将自动注入记忆召回，并按记忆身份隔离读写。确认开启？';
       if (!(await confirmDialog({ title: '启用长期记忆', message: warnTxt, confirmText: '开启' }))) {
         e.target.checked = false;
         return;
@@ -759,7 +766,7 @@ function renderInstalled(el, { st, m, model, inst, state, meta, remoteConfigured
 /** 模型三件套就绪判定（status 数据源：apiBase/vlmModel/embeddingModel） */
 const modelSavedCheck = (model) => !!(model && model.apiBase && model.vlmModel && model.embeddingModel);
 
-// ============ Tab2 · 用户与密钥（最终方案 §六） ============
+// ============ Tab2 · 用户与密钥 ============
 
 /** 体量人性化 */
 const fmtSize = (b) => (b === undefined || b === null) ? '—'
@@ -780,7 +787,7 @@ const fmtActive = (iso) => {
 
 // ============ 记忆身份关联（identityMap：机器人 → OpenViking 用户） ============
 
-/** doc.memory 兜底取段（granularity 同款口径）；identityMap / displayNames 均为可选 Record */
+/** doc.memory 兜底取段；identityMap / displayNames 均为可选 Record */
 const memSeg = () => (S.doc.memory && typeof S.doc.memory === 'object') ? S.doc.memory : {};
 /** 缺省共享记忆身份（与后端 DEFAULT_MEMORY_UID 同口径：未显式关联的机器人共用 main） */
 const DEFAULT_UID = 'main';
@@ -802,8 +809,8 @@ const UID_RE = /^[A-Za-z0-9_.@-]{1,128}$/;
 const identityOrder = (r) => r.u.userId === 'web' ? 0 : r.members.length > 1 ? 1 : r.members.length === 1 ? 2 : 3;
 
 /**
- * 用户行（按记忆身份渲染）：显示名优先（displayNames > 唯一成员机器人名 > 推导名 > uid），
- * 技术 ID 缩为 code；类型徽标与成员 chips 由前端按 identityMap + bots 现算（后端 kind 仅兜底）。
+ * 用户行（.urow 标准组件）：显示名优先（displayNames > 唯一成员机器人名 > 推导名 > uid），
+ * 技术 ID 缩为 code；类型徽标与关联信息由前端按 identityMap + bots 现算。
  * members = 关联到该 uid 的机器人列表（{appId, name}）
  */
 function userRowHtml(u, members, bots) {
@@ -821,8 +828,8 @@ function userRowHtml(u, members, bots) {
       : u.userId);
   let kindTag;
   if (isWeb) kindTag = '<span class="tag ok">网页管理</span>';
-  else if (members.length > 1) kindTag = `<span class="tag warn">共享身份 × ${members.length}</span>`;
-  else if (members.length === 1) kindTag = '<span class="tag info">机器人专属</span>';
+  else if (members.length > 1) kindTag = `<span class="tag warn">共享 × ${members.length}</span>`;
+  else if (members.length === 1) kindTag = '<span class="tag info">专属</span>';
   else if (isLegacyChat) kindTag = '<span class="tag off">历史聊天者</span>';
   else if (ownBot) kindTag = '<span class="tag ghost">历史身份</span>';
   else kindTag = '<span class="tag ghost">未关联</span>';
@@ -830,56 +837,33 @@ function userRowHtml(u, members, bots) {
     ? `<span class="tag warn" title="重置密钥会使这 ${members.length} 台机器人的会话记忆暂不可用（下一条消息自动恢复）；删除前需先解除全部关联">⚠ 联动</span>`
     : '';
   const keyState = u.keyAvailable
-    ? `密钥 <span title="脱敏显示，完整密钥经「复制 key / 打开记忆空间」按需放行">${esc(u.keyHint || '••••')}</span>`
+    ? `密钥 ${esc(u.keyHint || '••••')}`
     : '<span style="color:var(--warn-tx)">密钥未在库</span>';
-  const meta = [fmtSize(u.sizeBytes), u.lastActive ? `活跃于 ${fmtActive(u.lastActive)}` : '暂无记忆数据'].filter(Boolean).join(' · ');
-  const memberChips = members.length
-    ? `<div class="chips">${members.map((b) => `<span class="chip" title="${esc(b.appId)}">🤖 ${esc(b.name || b.appId)}</span>`).join('')}</div>`
-    : isWeb ? '' : `<div class="chips"><span class="chip src">${ownBot ? '未关联 · 历史记忆保留' : '暂无机器人关联 · 历史数据保留'}</span></div>`;
-  const purpose = isWeb
-    ? '用途：网页端（Studio 记忆空间 / 文件系统页）用它这把'
-    : members.length > 1
-      ? '用途：成员机器人共用这份记忆，互相可见、互相沉淀'
-      : members.length === 1
-        ? '用途：该机器人的专属记忆（会话由 LCB 自动注入，无须手填）'
-        : ownBot
-          ? '用途：该机器人的历史记忆保留于此；在下方关联区重新关联即可继续使用'
-          : isLegacyChat ? '历史聊天者身份（{appId}-{ou_xxx} 旧口径）' : '';
-  return `<div style="display:flex;align-items:center;gap:12px;padding:11px 0;border-bottom:1px solid var(--border);flex-wrap:wrap">
-    <span style="width:8px;height:8px;border-radius:50%;background:var(--ok-tx);flex:0 0 auto"></span>
-    <div style="min-width:220px;flex:1">
-      <div style="font-size:13.5px;font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap">${esc(displayName)}
-        <span class="hint"><code style="font-size:11px" title="用户 ID 由 OpenViking 绑定在密钥与数据目录中（服务端无改名接口），不支持修改；中文对照请点「编辑」修改显示名称">${esc(u.userId)}</code></span>
+  const meta = [keyState, fmtSize(u.sizeBytes), u.lastActive ? `活跃于 ${fmtActive(u.lastActive)}` : '暂无记忆数据'].join(' · ');
+  const memberTxt = members.length ? ` · 关联 ${esc(members.map((b) => b.name || b.appId).join('、'))}` : '';
+  const avatar = esc((displayName || u.userId).charAt(0).toUpperCase());
+  return `<div class="urow">
+    <span class="u-ava">${avatar}</span>
+    <div class="u-main">
+      <div class="u-name">${esc(displayName)}
+        <code style="font-size:11px" title="用户 ID 由 OpenViking 绑定在密钥与数据目录中（服务端无改名接口），不支持修改；中文对照点「编辑」修改">${esc(u.userId)}</code>
         ${kindTag}${sharedWarning}
-        <span class="hint">${keyState}</span>
       </div>
-      ${memberChips}
-      <div class="hint" style="margin-top:3px">${meta}${purpose ? ` · ${esc(purpose)}` : ''}</div>
+      <div class="u-sub">${meta}${memberTxt}</div>
     </div>
-    <button class="btn sm primary" data-open="${esc(u.userId)}" title="以「${esc(displayName)}」的身份进入记忆空间：该密钥进剪贴板并自动打开 Studio 文件系统页，粘贴一次即连接${members.length > 1 ? `（共享身份：打开的是这 ${members.length} 台机器人共用的记忆）` : ''}">打开记忆空间</button>
-    <button class="btn sm" data-copy="${esc(u.userId)}" title="复制密钥（脱敏显示，此操作会留痕）">⧉ 复制key</button>
-    <button class="btn sm" data-rename="${esc(u.userId)}" title="编辑中文显示名称（仅本页展示；用户 ID 不支持修改）">编辑</button>
-    <button class="btn sm" data-reset="${esc(u.userId)}" title="重签密钥：旧密钥立即失效${members.length > 1 ? `，影响全部 ${members.length} 台关联机器人` : ''}">重置</button>
-    <button class="btn sm danger" data-del="${esc(u.userId)}" title="删除用户与记忆（先自动备份本地数据）">删除</button>
+    <div class="u-ops">
+      <button class="btn sm primary" data-open="${esc(u.userId)}" title="以该身份进入记忆空间：密钥进剪贴板并自动打开 Studio，粘贴一次即连接${members.length > 1 ? `（共享身份：打开的是这 ${members.length} 台机器人共用的记忆）` : ''}">打开记忆空间</button>
+      <button class="btn sm" data-copy="${esc(u.userId)}" title="复制密钥（脱敏显示，此操作会留痕）">⧉ Key</button>
+      <button class="btn sm" data-rename="${esc(u.userId)}" title="编辑中文显示名称（仅本页展示；用户 ID 不支持修改）">编辑</button>
+      <button class="btn sm" data-reset="${esc(u.userId)}" title="重签密钥：旧密钥立即失效${members.length > 1 ? `，影响全部 ${members.length} 台关联机器人` : ''}">重置</button>
+      <button class="btn sm danger" data-del="${esc(u.userId)}" title="删除用户与记忆（先自动备份本地数据）">删除</button>
+    </div>
   </div>`;
 }
 
 /**
- * 「连接 1933 网页控制台」指引卡 —— 回答两个问题：① Studio 那个框填哪把钥匙；② 为什么进去之后
- * 身份显示 default 且切不了。
- *
- * 起因（用户实测卡点）：
- *  - 登录框要「Root 或账号管理员 API 密钥」，而本页此前没有任何 root key 线索，唯一长得像的
- *    「模型配置 → API Key」是模型厂商 key，填进去必 401；
- *  - 用 Root key 进去后身份恒为 default，切不动 → 误以为「LCB 没按机器人隔离」。
- *
- * 事实（实弹探针 + Studio 前端文案双向确认）：
- *  - **Root key 是单段 48 字符**（无 account/user 段），代表 default 账号的管理员；Studio 明说
- *    「当前服务器模式不支持切换身份」，且「切换身份」不改 Root 管理凭证 → Root 登录态就是 default，
- *    这是 Studio 的设计，不是 LCB 隔离失效；
- *  - **用户 key 是三段 base64url(account).user.secret**，每个机器人一把（user 段 = appId）；
- *    服务端磁盘 `data/viking/default/user/{appId}/` 一机一目录，记忆物理隔离。
- *  → 所以「看某个机器人的记忆」必须用**那个机器人的用户 key 登录**，不是「在 Root 里切换」。
+ * 「连接 OpenViking Studio」快捷栏（单行 Panel）——① Studio 那个框填哪把钥匙；② 为什么进去
+ * 之后身份显示 default 且切不了。完整解释收进「ⓘ 说明」弹窗（openStudioGuideModal）。
  */
 function studioGuideCardHtml(rk, endpoint) {
   const srcLabel = rk?.source === 'config' ? 'config.yaml 的 memory.api_key'
@@ -887,21 +871,23 @@ function studioGuideCardHtml(rk, endpoint) {
   const stateHtml = rk?.configured
     ? `<span class="tag ok">✓ 已配置</span> <span class="hint">来源：${esc(srcLabel)}；查看行为会留痕</span>`
     : '<span class="tag err">✗ 未配置</span> <span class="hint">请到「服务与配置」点「检查修复」重新生成</span>';
-  // 精简（主人反馈）：hover 悬浮塞不下格式化长文 → ⓘ 改为「点击弹说明弹窗」，悬浮只留一句话
-  return `<div class="card" style="margin-top:12px">
-    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <b style="font-size:13.5px">🌐 连接 OpenViking Studio（${esc((endpoint || DEFAULT_ENDPOINT).replace(/\/+$/, ''))}/studio）</b>
-      <button class="btn sm ghost" id="memGuideInfo" title="Root 密钥与用户密钥的区别、如何进入某个机器人的记忆空间">ⓘ 连接说明</button>
-      <span style="flex:1"></span>
-      <button class="btn sm" id="memCopyRoot" title="复制 Root 密钥到剪贴板（查看行为留痕）" ${rk?.configured ? '' : 'disabled style="opacity:.5;cursor:not-allowed"'}>⧉ 复制 Root 密钥</button>
-      <button class="btn sm primary" id="memOpenStudio" title="复制 Root 密钥 → 打开 Studio 新标签 → 在「Root 或账号管理员 API 密钥」框 Ctrl+V 即可进入">打开 Studio 并复制</button>
-    </div>
-    <div id="memRootStatus" class="hint" style="margin-top:6px;line-height:1.7"></div>
-  </div>
-  <template id="memGuideState">${stateHtml}</template>`;
+  return `<div class="panel">
+    <header class="panel-head">
+      <h3>OpenViking Studio</h3>
+      <span class="hint"><code style="font-size:11px">${esc((endpoint || DEFAULT_ENDPOINT).replace(/\/+$/, ''))}/studio</code></span>
+      <button class="btn sm ghost" id="memGuideInfo" title="Root 密钥与用户密钥的区别、如何进入某个机器人的记忆空间">ⓘ 说明</button>
+      <div class="panel-actions">
+        ${rk?.configured ? '<span class="tag ok">Root 密钥已配置</span>' : '<span class="tag err">Root 密钥未配置</span>'}
+        <button class="btn sm" id="memCopyRoot" title="复制 Root 密钥到剪贴板（查看行为留痕）" ${rk?.configured ? '' : 'disabled style="opacity:.5;cursor:not-allowed"'}>⧉ 复制 Root 密钥</button>
+        <button class="btn sm primary" id="memOpenStudio" title="复制 Root 密钥 → 打开 Studio 新标签，粘贴一次即进入">打开 Studio</button>
+      </div>
+      <span id="memRootStatus" class="hint" style="flex-basis:100%"></span>
+    </header>
+    <template id="memGuideState">${stateHtml}</template>
+  </div>`;
 }
 
-/** 「连接说明」弹窗（点击 ⓘ 打开；富文本排版，替代塞不下也看不清的 hover 长提示） */
+/** 「ⓘ 说明」弹窗（点击打开；富文本排版，替代塞不下也看不清的 hover 长提示） */
 function openStudioGuideModal() {
   const stateHtml = document.getElementById('memGuideState')?.innerHTML || '';
   openModal({
@@ -911,7 +897,7 @@ function openStudioGuideModal() {
       <div class="sub-title">方式一 · 管理员（Root 密钥）</div>
       <div class="desc" style="margin:0 0 4px">用于<b>管理</b>：列出用户、复制/重置他人密钥、账号设置。用它登录后，Studio 里的身份<b>固定显示为 <code>default</code> 且无法切换</b>——这是 Studio 的设计（管理员凭证不含具体用户身份），<b>不代表机器人记忆没隔离</b>。</div>
       <div class="sub-title" style="margin-top:14px">方式二 · 查看某个机器人的记忆（该机器人的用户密钥）</div>
-      <div class="desc" style="margin:0 0 4px">在下方用户列表点那一行<b>「打开记忆空间」</b>：密钥自动进剪贴板并打开该身份的记忆页，粘贴一次即可进入。每个机器人一把独立密钥、一机一目录，数据物理隔离。</div>
+      <div class="desc" style="margin:0 0 4px">在用户列表点那一行<b>「打开记忆空间」</b>：密钥自动进剪贴板并打开该身份的记忆页，粘贴一次即可进入。每个机器人一把独立密钥、一机一目录，数据物理隔离。</div>
       <div class="banner warn" style="margin-top:12px"><span>⚠️ 两种登录态<b>不能互相切换</b>：看 A 机器人就用 A 的密钥进。<br>⚠️ <b>不要</b>把「模型配置」里的模型厂商 API Key（智谱等）填进 Studio——那是调模型用的，与鉴权无关，填了必 401。</span></div>
       <div class="hint" style="margin-top:12px">Root 密钥状态：${stateHtml}</div>`,
     footHtml: `<span class="sp"></span><button class="btn primary" id="mgOk">知道了</button>`,
@@ -919,82 +905,55 @@ function openStudioGuideModal() {
   $('#mgOk').onclick = closeModal;
 }
 
-/** Tab2 主渲染：一键初始化 + Studio 接入指引 + 用户列表（网页管理 / 机器人分组）+ 粒度向导 */
+/** Tab2 主渲染：Studio 快捷栏 + 用户列表 + 机器人关联（粒度升级暂未开放，不展示） */
 function renderUsersTab(el, { st, m }) {
   const u = usersSnapshot;
   const healthy = !!st.health?.healthy;
   const apiKeyMode = st.health?.authMode === 'api_key';
-  const gran = (S.doc.memory && typeof S.doc.memory === 'object' && S.doc.memory.granularity) || 'bot';
 
   let bodyHtml;
   if (!u) {
-    bodyHtml = `<div class="card"><div class="hint">用户列表加载失败（服务未运行或请求异常）。</div>
-      <button class="btn sm" id="memUsersRetry" style="margin-top:10px">重试</button></div>`;
+    bodyHtml = `<div class="panel"><div class="panel-body">
+      <div class="hint">用户列表加载失败（服务未运行或请求异常）。</div>
+      <button class="btn sm" id="memUsersRetry" style="margin-top:10px">重试</button></div></div>`;
   } else if (!healthy) {
-    bodyHtml = `<div class="card">
-      <div style="background:var(--warn-bg);border-radius:10px;padding:14px 16px">
-        <b>服务未运行</b>
-        <div class="hint" style="margin-top:4px;line-height:1.7">${esc(u.error || st.health?.detail || 'OpenViking 服务不可达')}——请先到「服务与配置」Tab 拉起服务，再回到本页管理用户与密钥。</div>
-      </div></div>`;
+    bodyHtml = `<div class="panel"><div class="panel-body">
+      <div class="banner warn"><span>${esc(u.error || st.health?.detail || 'OpenViking 服务不可达')}——请先到「服务与配置」启动服务，再回来管理用户与密钥。</span></div>
+    </div></div>`;
   } else if (!apiKeyMode) {
-    bodyHtml = `<div class="card">
-      <div style="background:var(--off-bg);border-radius:10px;padding:14px 16px">
-        <b>当前为 ${esc(u.authMode || 'dev')} 模式：无须用户密钥</b>
-        <div class="hint" style="margin-top:4px;line-height:1.7">本机回环免鉴权，机器人身份经命名空间隔离（身份恒为生效关联 uid：缺省共享 main，显式映射为映射 uid）——浏览器打开记忆空间可直接访问。部署走向多人共享 / 出现敏感内容隔离需求时，配置 root_api_key 切换到 api_key 模式后，回本页即可管理用户与密钥。</div>
-      </div>
-      ${bindingCardHtml(st.bots || [])}
-      ${granularityCardHtml(gran)}</div>`;
+    bodyHtml = `<div class="banner info" style="margin-bottom:16px"><span>当前为 ${esc(u.authMode || 'dev')} 模式：本机免鉴权，浏览器可直接访问记忆空间；机器人身份经命名空间隔离（缺省共享 main，显式映射为映射 uid）。</span></div>
+      ${bindingCardHtml(st.bots || [])}`;
   } else {
     const bots = st.bots || [];
-    // 记忆身份单列表（v4 原型形态）：按 成员数 排序（网页管理 → 共享 → 专属 → 历史/未关联）
+    // 记忆身份单列表：按 成员数 排序（网页管理 → 共享 → 专属 → 历史/未关联）
     const rows = u.users
       .map((x) => ({ u: x, members: membersOf(bots, x.userId) }))
       .sort((a, b) => identityOrder(a) - identityOrder(b));
-    bodyHtml = `<div class="card">
-      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-        <h3 style="margin:0">用户与密钥</h3>
-        <span class="hint">${esc(String(u.users.length))} 个用户 · 合计 ${fmtSize(u.totalBytes)} 记忆数据</span>
-        <span style="flex:1"></span>
-        <button class="btn sm primary" id="memUserCreate" title="新建 OpenViking 用户（可填中文显示名称，仅本页展示）">＋ 新建用户</button>
-        <button class="btn sm" id="memUsersRefresh">↻ 刷新</button>
-      </div>
-      <div class="desc" style="margin-top:6px">记忆身份 = OpenViking 用户（账号 <code>${esc(m.account || 'default')}</code> 下）。每台机器人<b>关联且仅关联一个</b>身份，会话记忆读写该身份——缺省统一关联共享用户 <code>main</code>（多台机器人共用一份记忆），需要隔离时在下方关联区改绑其他用户。
-        <span class="tip" style="vertical-align:-1px" data-tip="密钥落盘已加密；1933 网页右上角身份显示的是技术 ID（服务端仅支持 ASCII、无显示名字段），中文对照以本页「显示名称」为准——点用户行「编辑」可修改。用户 ID 由 OpenViking 绑定在密钥与数据目录中，不支持修改。">ⓘ</span></div>
-      ${u.authInitNeeded ? `<div class="hint" style="margin-top:10px;padding:9px 14px;background:var(--warn-bg);color:var(--warn-tx);border-radius:10px">🔑 待初始化鉴权：网页端用户尚未创建，浏览器打开记忆空间会 401——LCB 启动已包含 web 用户自动签发，稍候点「↻ 刷新」；持续缺失请检查服务与 root key。</div>` : ''}
-      ${u.users.length === 0 && !u.authInitNeeded ? '<div class="hint" style="margin-top:12px">暂无用户——点「＋ 新建用户」创建，或由 LCB 启动时自动补签。</div>' : ''}
+    bodyHtml = `
       ${studioGuideCardHtml(u.rootKey, m.endpoint)}
-      <div style="margin-top:6px">${rows.map((r) => userRowHtml(r.u, r.members, bots)).join('')}</div>
-      ${bindingCardHtml(bots)}
-      ${granularityCardHtml(gran)}
-    </div>`;
+      <div class="panel">
+        <header class="panel-head"><h3>记忆用户</h3>
+          <span class="panel-sub">账号 <code>${esc(m.account || 'default')}</code> · ${esc(String(u.users.length))} 个 · ${fmtSize(u.totalBytes)}</span>
+          <div class="panel-actions">
+            <button class="btn sm primary" id="memUserCreate" title="新建 OpenViking 用户（可填中文显示名称，仅本页展示）">＋ 新建用户</button>
+            <button class="btn sm" id="memUsersRefresh">↻ 刷新</button>
+          </div></header>
+        <div class="panel-body" style="padding-top:6px">
+          ${u.authInitNeeded ? `<div class="banner warn" style="margin-bottom:10px"><span>🔑 网页端用户尚未创建——LCB 启动已包含自动签发，稍候点「↻ 刷新」；持续缺失请检查服务与 Root Key。</span></div>` : ''}
+          ${u.users.length === 0 && !u.authInitNeeded ? '<div class="hint">暂无用户——点「＋ 新建用户」创建，或由 LCB 启动时自动补签。</div>' : ''}
+          ${rows.map((r) => userRowHtml(r.u, r.members, bots)).join('')}
+        </div>
+      </div>
+      ${bindingCardHtml(bots)}`;
   }
   el.innerHTML = bodyHtml;
   bindUsersTabActions(el, { m, st });
 }
 
-/** 粒度向导卡（方案 §六：默认 bot 级；「升级到 bot×人」开关 = 增量升级意向，不动既有 key 与记忆） */
-const granularityCardHtml = (gran) => `
-  <div class="card" style="margin-top:14px;">
-    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-      <b style="font-size:13.5px">记忆粒度</b>
-      <span class="hint">${gran === 'bot-user' ? '已选择：bot × 人（每位聊天者独立空间）' : '当前：全部机器人共享 main 身份（默认，单机自用零损失）'}</span>
-      <span style="flex:1"></span>
-      <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer">
-        <span class="hint">升级到 bot×人（暂不支持升级）</span>
-        <!-- 我暂时把这个开关关掉，暂时不开放开启 -->
-        <!--<label class="switch"><input type="checkbox" id="memGran" ${gran === 'bot-user' ? 'checked' : ''}><span class="track"></span></label>-->
-      </label>
-    </div>
-    <div class="hint" style="margin-top:8px;line-height:1.8">升级属<b>增量演进</b>：不影响既有密钥与记忆、会话不中断，仅为新聊天者追加独立签发。
-      <span class="tip" style="vertical-align:-1px" data-tip="建议触发条件（任一出现即升级）：同一 bot 服务 2 人以上且内容敏感；出现「记忆是谁写的」追溯需求；部署走向团队共享。">ⓘ</span></div>
-  </div>`;
-
 /**
  * 「飞书机器人 → 记忆身份」关联卡：每台机器人一个下拉（关联且仅关联一个用户；多台关联同一
  * 用户 = 共享记忆）。选择只暂存（行内亮「保存」），保存经确认弹窗写 doc.identityMap → saveDoc
- * 落盘 → memory 热重载自动重签（新 uid 由签发路径自动建户）→ 下一条消息生效。
- * 选项：缺省共享用户 main（不存在也保留，标「待创建」）→ 其他可用用户（含历史 appId 专属用户，
- * 可选回以接续旧记忆）→ ➕ 新建共享身份并绑定（弹窗）。
+ * 落盘 → memory 热重载自动重签 → 下一条消息生效。
  * web / 历史聊天者身份不可作为关联目标（前者网页专用，后者是旧口径遗留）。
  */
 function bindingCardHtml(bots) {
@@ -1005,11 +964,11 @@ function bindingCardHtml(bots) {
   const rowsHtml = bots.map((b) => {
     const cur = resolvedUid(b.appId);
     const opts = [];
-    // 首选项 = 缺省共享用户 main（与后端 DEFAULT_MEMORY_UID 同口径；未显式关联的机器人都在这里）
+    // 首选项 = 缺省共享用户 main（与后端 DEFAULT_MEMORY_UID 同口径）
     const mainDisp = uidDisplayName(DEFAULT_UID);
     const mainN = membersOf(bots, DEFAULT_UID).length;
     const mainOwn = users.some((x) => x.userId === DEFAULT_UID);
-    opts.push(`<option value="${esc(DEFAULT_UID)}" ${cur === DEFAULT_UID ? 'selected' : ''}>${esc(mainDisp || DEFAULT_UID)}（缺省 · 共享记忆${mainOwn ? '' : ' · 待创建'}${mainN ? ` · ${mainN} 台关联` : ''}）</option>`);
+    opts.push(`<option value="${esc(DEFAULT_UID)}" ${cur === DEFAULT_UID ? 'selected' : ''}>${esc(mainDisp || DEFAULT_UID)}（默认 · 共享${mainOwn ? '' : ' · 待创建'}${mainN ? ` · ${mainN} 台` : ''}）</option>`);
     for (const x of eligible) {
       if (x.userId === DEFAULT_UID) continue;
       const n = membersOf(bots, x.userId).length;
@@ -1017,35 +976,28 @@ function bindingCardHtml(bots) {
       const label = `${disp || x.userId}（${[disp ? x.userId : null, n ? `${n} 台关联` : '未关联'].filter(Boolean).join(' · ')}）`;
       opts.push(`<option value="${esc(x.userId)}" ${cur === x.userId ? 'selected' : ''}>${esc(label)}</option>`);
     }
-    opts.push('<option value="__new__">➕ 新建共享身份并绑定…</option>');
-    const mates = membersOf(bots, cur).filter((x) => x.appId !== b.appId);
-    const curDisp = uidDisplayName(cur);
-    const curDesc = cur === DEFAULT_UID
-      ? `当前：关联缺省共享用户 <code>${esc(DEFAULT_UID)}</code>（与未显式关联的机器人共用一份记忆）`
-      : `当前：关联${curDisp ? `「${esc(curDisp)}」` : ''} <code>${esc(cur)}</code>${mates.length ? `（与 ${esc(mates.map((x) => x.name || x.appId).join('、'))} 共用）` : '（独立记忆）'}`;
-    return `<div data-bindrow="${esc(b.appId)}" style="display:flex;align-items:center;gap:12px;padding:11px 0;border-bottom:1px solid var(--border);flex-wrap:wrap">
-      <div style="min-width:200px;flex:1">
-        <div style="font-size:13.5px;font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap">${esc(b.name || b.appId)}
-          <span class="hint"><code style="font-size:11px">${esc(b.appId)}</code></span>
-        </div>
-        <div class="hint" style="margin-top:2px">${curDesc}</div>
+    opts.push('<option value="__new__">＋ 新建身份并绑定…</option>');
+    return `<div class="urow" data-bindrow="${esc(b.appId)}">
+      <div class="u-main">
+        <div class="u-name">${esc(b.name || b.appId)} <code style="font-size:11px">${esc(b.appId)}</code></div>
       </div>
-      <select data-bindsel="${esc(b.appId)}" style="width:260px" title="每台机器人只能关联一个 OpenViking 用户；多台关联同一用户即共享记忆">${opts.join('')}</select>
-      <button class="btn sm primary" data-savebind="${esc(b.appId)}" hidden>保存</button>
+      <div class="u-ops">
+        <select data-bindsel="${esc(b.appId)}" style="width:280px" title="每台机器人只能关联一个记忆身份；多台关联同一身份即共享记忆">${opts.join('')}</select>
+        <button class="btn sm primary" data-savebind="${esc(b.appId)}" hidden>保存</button>
+      </div>
     </div>`;
   }).join('');
-  return `<div style="margin-top:16px">
-    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <b style="font-size:13.5px">飞书机器人 → 记忆身份</b>
-      <button class="btn sm ghost" id="memBindInfo" title="关联规则、共享记忆语义、生效与迁移">ⓘ 分配说明</button>
-    </div>
-    <div class="desc" style="margin-top:4px">为每台机器人选择要<b>关联</b>的 OpenViking 用户：一台机器人只能关联一个用户；多台关联同一用户即共享记忆（互相可见、互相沉淀）。保存后下一条消息生效，运行中的会话自动重建。</div>
-    <div style="margin-top:4px">${rowsHtml}</div>
+  return `<div class="panel">
+    <header class="panel-head"><h3>机器人关联</h3>
+      <span class="panel-sub">一台机器人关联一个记忆身份；多台关联同一身份即共享记忆</span>
+      <button class="btn sm ghost" id="memBindInfo" title="关联规则、共享记忆语义、生效与迁移">ⓘ 说明</button>
+    </header>
+    <div class="panel-body" style="padding-top:4px">${rowsHtml}</div>
   </div>`;
 }
 
 /**
- * 新建用户弹窗（v4 原型形态；bindTo 传 appId = 创建并关联到该机器人）。
+ * 新建用户弹窗（bindTo 传 appId = 创建并关联到该机器人）。
  * 创建走 POST /api/memory/users/create（Admin API 建户 + 密钥入保险库）；显示名称写
  * doc.displayNames、关联写 doc.identityMap，一并 saveDoc 落盘（memory 热重载自动重签生效）。
  * 校验失败红字留在弹窗内；Enter 提交 / Esc 关闭。
@@ -1056,12 +1008,11 @@ function openCreateModal(bindTo, bindToName) {
     width: 'min(520px,92vw)',
     bodyHtml: `
       ${bindTo ? `<div class="banner info" style="margin-bottom:8px"><span>创建后将关联到机器人：<b>${esc(bindToName || bindTo)}</b>（下一条消息生效）</span></div>` : ''}
-      <label class="fld" style="margin-top:0">用户 ID（记忆身份标识 · 仅字母/数字/_ . @ -）</label>
-      <input type="text" id="muDlgUid" placeholder="如 shared-work" autocomplete="off">
+      <label class="fld" style="margin-top:0">用户 ID</label>
+      <input type="text" id="muDlgUid" placeholder="仅字母/数字/_ . @ -（如 shared-work）" autocomplete="off">
       <div id="muDlgErr" style="display:none;color:var(--err-tx);font-size:12px;margin-top:5px"></div>
-      <label class="fld">显示名称（可空 · 中文友好名，仅本页展示）</label>
-      <input type="text" id="muDlgDisp" placeholder="如：日常共享记忆" autocomplete="off">
-      <div class="hint" style="margin-top:12px">创建后自动签发密钥；密钥仅在「复制 key / 打开记忆空间」时放行并留痕。OpenViking 的用户 ID 仅支持 ASCII——中文请填「显示名称」。</div>`,
+      <label class="fld">显示名称</label>
+      <input type="text" id="muDlgDisp" placeholder="可选 · 中文友好名，仅本页展示" autocomplete="off">`,
     footHtml: `<span class="sp"></span><button class="btn" id="muDlgCancel">取消</button><button class="btn primary" id="muDlgOk">${bindTo ? '创建并关联' : '创建并签发密钥'}</button>`,
   });
   const uidEl = $('#muDlgUid');
@@ -1114,10 +1065,9 @@ function openCreateModal(bindTo, bindToName) {
 
 /**
  * 修改显示名弹窗（用户行「编辑」按钮入口）：displayNames 是 LCB 侧中文对照映射（doc.memory.displayNames，
- * 仅本页与列表展示）。用户 ID 锁定只读——OpenViking 0.5.0 无 rename 接口，且 user_id 硬编码在
- * 每把密钥（base64url(account).user.secret）与数据目录（data/viking/<账号>/user/<uid>/）里，
- * 改 ID 即全部密钥失效、历史记忆失联，故只放开显示名。清空保存 = 删除映射条目（列表回落为
- * 机器人名/技术 ID）；落盘走 saveDoc（与新建弹窗同管道），成功后重拉用户快照重渲染。
+ * 仅本页与列表展示）。用户 ID 锁定只读——OpenViking 无 rename 接口，且 user_id 硬编码在
+ * 每把密钥与数据目录里，改 ID 即全部密钥失效、历史记忆失联，故只放开显示名。
+ * 清空保存 = 删除映射条目（列表回落为机器人名/技术 ID）；落盘走 saveDoc。
  */
 function openRenameModal(uid) {
   const cur = uidDisplayName(uid);
@@ -1125,14 +1075,14 @@ function openRenameModal(uid) {
     title: '修改显示名称',
     width: 'min(520px,92vw)',
     bodyHtml: `
-      <label class="fld" style="margin-top:0">用户 ID（只读 · OpenViking 身份标识）</label>
+      <label class="fld" style="margin-top:0">用户 ID（只读）</label>
       <div style="display:flex;align-items:center;gap:8px">
         <code style="font-size:12.5px;padding:9px 12px;background:rgba(127,127,127,.08);border-radius:8px;flex:1;user-select:text;overflow-wrap:anywhere">${esc(uid)}</code>
-        <span class="tip" data-tip="用户 ID 由 OpenViking 硬编码进每把用户密钥（base64url(账号).用户.密钥）与数据目录（data/viking/账号/user/ID），服务端无改名接口——修改即密钥全部失效、历史记忆失联。因此锁定只读，中文对照请改下方显示名称。">ⓘ</span>
+        <span class="tip" data-tip="用户 ID 硬编码进密钥与数据目录（服务端无改名接口），修改即密钥全部失效——故锁定只读，中文对照请改下方显示名称。">ⓘ</span>
       </div>
-      <label class="fld">显示名称（可空 · 中文友好名，仅本页展示）</label>
-      <input type="text" id="muRenDisp" placeholder="如：日常共享记忆" value="${esc(cur)}" maxlength="64" autocomplete="off">
-      <div class="hint" style="margin-top:12px">清空并保存 = 删除显示名称，列表回落为机器人名 / 技术 ID。改名不影响密钥、记忆数据与机器人关联。</div>`,
+      <label class="fld">显示名称</label>
+      <input type="text" id="muRenDisp" placeholder="可选 · 中文友好名，仅本页展示" value="${esc(cur)}" maxlength="64" autocomplete="off">
+      <div class="mini-note" style="margin-top:10px">清空并保存 = 删除显示名称；不影响密钥、记忆数据与机器人关联。</div>`,
     footHtml: `<span class="sp"></span><button class="btn" id="muRenCancel">取消</button><button class="btn primary" id="muRenOk">保存</button>`,
   });
   const dispEl = $('#muRenDisp');
@@ -1164,7 +1114,7 @@ function openBindInfoModal() {
     width: 'min(560px,92vw)',
     bodyHtml: `
       <div class="sub-title">关联规则</div>
-      <div class="desc" style="margin:0">每台飞书机器人<b>只能关联一个</b> OpenViking 用户；缺省统一关联共享用户 <code>main</code>（所有未显式关联的机器人共用一份记忆，不再按应用各建用户）。</div>
+      <div class="desc" style="margin:0">每台飞书机器人<b>只能关联一个</b> OpenViking 用户；缺省统一关联共享用户 <code>main</code>（所有未显式关联的机器人共用一份记忆）。</div>
       <div class="sub-title" style="margin-top:14px">共享记忆</div>
       <div class="desc" style="margin:0">多台机器人关联<b>同一个</b>用户即共享记忆：互相可见、互相沉淀（A 机器人记住的事，B 机器人也能召回）。</div>
       <div class="sub-title" style="margin-top:14px">生效与迁移</div>
@@ -1189,7 +1139,7 @@ function bindUsersTabActions(el, { m, st }) {
   const refreshBtn = $('#memUsersRefresh');
   if (refreshBtn) refreshBtn.onclick = reload;
 
-  // —— 新建用户弹窗入口（卡片头「＋ 新建用户」） ——
+  // —— 新建用户弹窗入口（用户卡「＋ 新建用户」） ——
   const createBtn = $('#memUserCreate');
   if (createBtn) createBtn.onclick = () => openCreateModal();
 
@@ -1282,14 +1232,12 @@ function bindUsersTabActions(el, { m, st }) {
   if (openStudioBtn) openStudioBtn.onclick = openStudio;
   // 指引卡内的「复制 Root 密钥」（同一 handler，多入口）
   el.querySelectorAll('[data-root-copy]').forEach((b) => { b.onclick = copyRoot; });
-  // ⓘ 连接说明 → 点击弹富文本弹窗（hover 塞不下长文案）
+  // ⓘ 连接说明 → 点击弹富文本弹窗
   const guideBtn = $('#memGuideInfo');
   if (guideBtn) guideBtn.onclick = openStudioGuideModal;
 
-  // 打开记忆空间（最终方案 §三 决策 5）：密钥进剪贴板 → 自动新标签开 Web Studio 文件系统页
-  //（深链 /studio/filesystem 直落记忆目录树，避开默认的 VikingBot 标签——那是 OpenViking
-  //  自带的 Agent 对话功能，需 --with-bot 启动，与记忆浏览无关）。未连接的浏览器会被
-  //  Studio 引导到连接设置页，粘贴一次即可。
+  // 打开记忆空间：密钥进剪贴板 → 自动新标签开 Web Studio 文件系统页（深链 /studio/filesystem
+  // 直落记忆目录树）。未连接的浏览器会被 Studio 引导到连接设置页，粘贴一次即可。
   const openSpace = async (uid) => {
     try {
       const r = await api('POST', '/api/memory/users/reveal', { user_id: uid });
@@ -1332,7 +1280,7 @@ function bindUsersTabActions(el, { m, st }) {
     // 关联防呆：仍有机器人关联该身份时禁止删除（先改关联，防止成员机器人集体失忆）
     const linked = membersOf(st.bots || [], uid);
     if (linked.length > 0) {
-      return toast(`无法删除：${esc(linked.map((b) => b.name || b.appId).join('、'))} 仍关联着该用户，请先在下方改关联到其他用户`, true);
+      return toast(`无法删除：${esc(linked.map((b) => b.name || b.appId).join('、'))} 仍关联着该用户，请先改关联到其他用户`, true);
     }
     if (!(await confirmDialog({
       title: '删除用户', danger: true,
@@ -1342,8 +1290,7 @@ function bindUsersTabActions(el, { m, st }) {
     try {
       const r = await api('POST', '/api/memory/users/delete', { user_id: uid });
       toast(r.ok ? (r.detail || '已删除') : (r.error || r.detail || '删除失败'), !r.ok);
-      // 顺手清理中文对照映射（displayNames 是 LCB 侧条目，用户已删则映射无主，残留会在列表
-      // 「显示名优先」链路里变成幽灵名字；清理失败不回滚删除本身——残留无害，仅展示层冗余）
+      // 顺手清理中文对照映射（displayNames 是 LCB 侧条目，用户已删则映射无主；清理失败不回滚删除本身）
       if (r.ok && S.doc?.memory && typeof S.doc.memory === 'object'
         && S.doc.memory.displayNames && typeof S.doc.memory.displayNames === 'object'
         && uid in S.doc.memory.displayNames) {
@@ -1363,29 +1310,12 @@ function bindUsersTabActions(el, { m, st }) {
     if (t.dataset.del) return void delUser(t.dataset.del);
     if (t.dataset.rename) return void openRenameModal(t.dataset.rename);
   });
-
-  const granEl = $('#memGran');
-  if (granEl) granEl.onchange = async (e) => {
-    const next = e.target.checked ? 'bot-user' : 'bot';
-    if (!S.doc.memory || typeof S.doc.memory !== 'object') S.doc.memory = {};
-    const old = S.doc.memory.granularity;
-    S.doc.memory.granularity = next;
-    if (await saveDoc()) {
-      toast(next === 'bot-user'
-        ? '已记录升级意向：bot×人（增量生效——既有密钥与记忆不动，新聊天者独立签发）'
-        : '已回到每 bot 一把密钥');
-    } else {
-      S.doc.memory.granularity = old;
-      e.target.checked = !e.target.checked;
-    }
-  };
 }
 
 export const page = {
   id: 'memory',
   title: '记忆增强',
-  // desc: 'OpenViking 长期记忆：自动召回历史、归档提炼，按机器人命名空间隔离',
-  desc: '',
+  desc: 'OpenViking 长期记忆服务与身份隔离',
   legend: false,
   icon: '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/>',
   render: renderMemory,
