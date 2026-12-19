@@ -1429,7 +1429,7 @@ export function createBridge(
         // 一次性选择语义：本卡随即终态化（移除挂起项，迟到点击按孤儿卡 toast 提示），再切重发 /ws
         wsPending.delete(action.value.requestId);
         return {
-          toast: { type: 'success', content: `已切换工作区：${target.name}（已开启新会话，/resume 可切回历史）` },
+          toast: { type: 'success', content: `已切换工作区：${target.name}` },
           // 回调响应内联换卡：整卡替换为终态提示（纯 markdown 无按钮），不能再点
           card: { type: 'raw', data: buildWorkspaceSwitchedCard(target.name, target.path, config.card?.width ?? 'default') },
         };

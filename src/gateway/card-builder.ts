@@ -964,7 +964,7 @@ function wsSwitchButton(requestId: string, name: string, current: boolean): unkn
  *  为 markdown 列表） */
 export function buildWorkspaceCard(req: WorkspaceCardRequest, widthMode: 'default' | 'fill' = 'default'): unknown {
   const elements: unknown[] = [
-    md(`**选择工作区**（当前：**${req.currentName}**）\n<font color='grey'>点击工作区名直接切换；切换后自动开启新会话（历史保留，/resume 可切回）</font>`),
+    md(`**选择工作区**（当前：**${req.currentName}**）\n<font color='grey'>点击工作区名直接切换</font>`),
   ];
   for (const w of req.workspaces) {
     elements.push({
@@ -981,6 +981,6 @@ export function buildWorkspaceCard(req: WorkspaceCardRequest, widthMode: 'defaul
 /** 工作区切换完成终态卡：纯 markdown 无交互组件——一次性选择语义（点过即定），再切重发 /ws */
 export function buildWorkspaceSwitchedCard(name: string, path: string, widthMode: 'default' | 'fill' = 'default'): unknown {
   return card([
-    md(`已切换到工作区：**${name}**（\`${path}\`）\n<font color='grey'>已自动开启新会话（历史保留，/resume 可切回）；再次切换请重发 /ws</font>`),
+    md(`已切换到工作区：**${name}**（\`${path}\`）`),
   ], widthMode);
 }

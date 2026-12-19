@@ -310,7 +310,7 @@ export async function handleCommand(text: string, ctx: CommandContext): Promise<
         // 分身与主机器人共用统一话术：不区分「不存在」与「白名单外」，不解释保护对象
         if (!target) return { handled: true, reply: `工作区 "${args[1] ?? ''}" 不存在或不在允许切换的范围内，/ws 查看` };
         applyWorkspaceSwitch(store, key, target);
-        return { handled: true, pointerTouched: true, reply: `✅ 已切换工作区：**${target.name}**（${target.path}）。已自动开启新会话（/resume 可切回历史）` };
+        return { handled: true, pointerTouched: true, reply: `✅ 已切换工作区：**${target.name}**（${target.path}）` };
       }
       return { handled: true, reply: '用法：/ws（卡片切换）| /ws list | /ws use <名字>' };
     }
