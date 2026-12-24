@@ -48,6 +48,13 @@ export function memoryEndpoint(memory: Pick<MemoryConfig, 'endpoint'>): string {
   return memory.endpoint?.trim() || DEFAULT_MEMORY_ENDPOINT;
 }
 
+/** memory 段的受管服务绑定地址（缺省 127.0.0.1 = 仅本机）：B3 spawn --host 与 ov.conf
+ *  server.host 渲染共用同一解析，两处永不矛盾。设 0.0.0.0 = 局域网其他设备可访问 1933
+ *  （自行放行防火墙入站、重启 LCB 生效；remote 模式不消费此值）。纯函数 exported 便于单测 */
+export function memoryBindHost(memory?: Pick<MemoryConfig, 'host'>): string {
+  return memory?.host?.trim() || '127.0.0.1';
+}
+
 /**
  * 机器人生效的记忆身份（OpenViking user_id，identityMap 解析的唯一真相）：
  * - web（管理面固定身份）→ 恒为 'web'，不参与映射（网页端不是机器人，永远用自己的用户）

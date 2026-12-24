@@ -186,6 +186,10 @@ export interface MemoryConfig {
   version?: string;
   /** remote 模式的 server 地址；embedded 由 LCB 分配后回写。缺省 http://127.0.0.1:1933 */
   endpoint?: string;
+  /** 受管服务绑定地址（embedded 模式消费；缺省 127.0.0.1 = 仅本机）。设 0.0.0.0 = 局域网其他
+   *  设备可访问 1933（API/Studio 有 key 与登录保护，但须自行放行防火墙入站、重启 LCB 生效）。
+   *  spawn --host 与 ov.conf server.host 同源取此值；remote 模式不消费 */
+  host?: string;
   /** OPENVIKING_ACCOUNT（全局账号轴）；缺省 "lcb" */
   account?: string;
   /** OPENVIKING_API_KEY：root key 只进 LCB 侧（配置盘 + 子进程 env），永不出现在浏览器/日志。

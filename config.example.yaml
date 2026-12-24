@@ -176,6 +176,8 @@ concurrency: 3                 # 全局并发上限（未单独配置的 app 沿
 #                             # 异常请先清理 shell 中的 OPENVIKING_* 导出
 #   mode: embedded            # embedded = LCB 受管本地服务（一键安装）；remote = 外部已跑的 server
 #   endpoint: http://127.0.0.1:1933
+#   host: 127.0.0.1           # 受管服务绑定地址（缺省仅本机）。设 0.0.0.0 = 局域网其他设备可访问
+#                             # 1933（API/Studio 有 key 与登录保护；须自行放行防火墙入站，重启 LCB 生效）
 #   account: lcb              # 账号轴（全局），缺省 lcb；用户轴 = appId-飞书userId 每消息自动拼装
 #   api_key: xxxx             # root key（只进 LCB 侧用于签发 per-bot user key，永不下发子进程/
 #                             # 落盘）。服务为 dev 模式（无 root_api_key）时可空

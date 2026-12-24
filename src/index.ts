@@ -37,7 +37,7 @@ import { BRIDGE_MCP_JSON, readMcpServersFromJsonFile } from './web/skills-mcp-ap
 import { FEISHU_NOTIFY_SOP_PROMPT, TOOL_HINT_PROMPT } from './notify-sop.js';
 import { ensureProfileSettingsFile, resolveAppProfile, resolveAppProfileModel } from './app-profile.js';
 import {
-  MEMORY_PLUGIN_NAME, createMemoryProvider, ensureMemoryUserKeys, memoryEndpoint, memoryEnvFor, resolveMemoryUid,
+  MEMORY_PLUGIN_NAME, createMemoryProvider, ensureMemoryUserKeys, memoryBindHost, memoryEndpoint, memoryEnvFor, resolveMemoryUid,
   type MemoryProvider,
 } from './memory.js';
 import { WEB_USER_ID, onUserKeyRotated, vaultStore } from './web/memory-users-api.js';
@@ -1854,6 +1854,7 @@ export async function startBridge(configPath: string = CONFIG_PATH): Promise<voi
         report = await ensureMemoryServiceRunning({
           endpoint: memoryEndpoint(memoryConf),
           mode: memoryConf.mode,
+          host: memoryBindHost(memoryConf),
         });
       } catch (e) {
         // 自举自身抛错（理论上 ensureMemoryServiceRunning 全程收敛为 report，这里是最后一道兜底）

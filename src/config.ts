@@ -359,7 +359,7 @@ export function normalizeMemory(doc: Record<string, unknown>): MemoryConfig | un
   if (raw === undefined || raw === null) return undefined;
   if (typeof raw !== 'object') throw new Error('memory 必须为对象（含 enabled / mode / endpoint），请检查 config.yaml');
   const m = raw as {
-    enabled?: unknown; mode?: unknown; version?: unknown; endpoint?: unknown;
+    enabled?: unknown; mode?: unknown; version?: unknown; endpoint?: unknown; host?: unknown;
     account?: unknown; api_key?: unknown; model?: unknown; granularity?: unknown;
     identityMap?: unknown; displayNames?: unknown;
   };
@@ -388,6 +388,7 @@ export function normalizeMemory(doc: Record<string, unknown>): MemoryConfig | un
   if (endpoint && !/^https?:\/\//.test(endpoint)) {
     throw new Error(`memory.endpoint 必须为 http(s):// 开头的 URL（当前值：${endpoint}），请检查 config.yaml`);
   }
+  const host = str(m.host, 'host');
   const account = str(m.account, 'account');
   const apiKey = str(m.api_key, 'api_key');
   // 记忆粒度（最终方案 §三 决策 2）：bot（缺省）/ bot-user（升级意向，增量演进不改既有 key）
@@ -472,6 +473,7 @@ export function normalizeMemory(doc: Record<string, unknown>): MemoryConfig | un
     ...(granularity ? { granularity } : {}),
     ...(identityMap ? { identityMap } : {}),
     ...(displayNames ? { displayNames } : {}),
+    ...(host ? { host } : {}),
   };
 }
 

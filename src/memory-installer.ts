@@ -10,7 +10,7 @@
 // - ov.conf schema（本机蓝本）：storage.workspace / embedding.dense{provider:"openai",model,api_key,api_base}
 //   / vlm{provider("glm"|"openai"),model,api_base,api_key} / server{host,port,root_api_key}
 // - 插件源：codeload.github.com/volcengine/OpenViking/<zip|tar.gz>/refs/<ref> → examples/claude-code-memory-plugin
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, copyFileSync, constants as FS_CONSTANTS, type Dirent } from 'node:fs';
 import { access } from 'node:fs/promises';
@@ -18,7 +18,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { parseDocument } from 'yaml';
 import type { BridgeConfig, MemoryConfig, MemoryModelConfig } from './types.js';
-import { probeMemoryHealth, MEMORY_PLUGIN_NAME, memoryAccount, memoryEndpoint } from './memory.js';
+import { probeMemoryHealth, MEMORY_PLUGIN_NAME, memoryAccount, memoryBindHost, memoryEndpoint } from './memory.js';
 
 /** 服务默认 pin 版本（实测环境；memory.version 可覆盖） */
 export const DEFAULT_OPENVIKING_PIN = '0.5.0';
@@ -78,7 +78,7 @@ export function getInstallState(): InstallState { return installState; }
 
 // ============ 受管服务子进程（崩溃重启 + 随 LCB 关停） ============
 
-interface ManagedProc { proc: ReturnType<typeof spawn>; port: number; restarts: number; stopped: boolean; confPath: string; startedAt: string; output: string[] }
+interface ManagedProc { proc: ReturnType<typeof spawn>; port: number; host: string; restarts: number; stopped: boolean; confPath: string; startedAt: string; output: string[] }
 let managed: ManagedProc | undefined;
 
 /** 受管进程最近输出环形缓冲上限（行；P0：失败文案带真实输出而非笼统指引） */
@@ -95,12 +95,39 @@ export function managedRecentOutput(maxLines = 12): string {
   return (managed?.output ?? []).slice(-maxLines).join('\n');
 }
 
-/** 停受管实例（页面 stop / LCB shutdown / 重装前）：幂等，未运行为 no-op */
+/** win32 进程树级联终止参数（exported 便于单测锁定语义） */
+export function treeKillArgs(pid: number): string[] { return ['/PID', String(pid), '/T', '/F']; }
+
+/** 受管服务启动参数（exported 便于单测；host 见 memoryBindHost——0.0.0.0 = 局域网可访问） */
+export function managedServerArgs(confPath: string, port: number, host: string): string[] {
+  return ['--config', confPath, '--host', host, '--port', String(port)];
+}
+
+/** 停受管实例（页面 stop / LCB shutdown / 重装前）：幂等，未运行为 no-op。
+ *  Windows 上 openviking-server.exe 是 pyinstaller 外壳，真正监听端口的 python 是其孙进程——
+ *  proc.kill() 只杀外壳、孙进程继续占端口，「重启服务」新进程秒退、连崩 3 次假死（2026-12-24
+ *  实锤缺陷）。win32 改 taskkill /T /F 级联杀整棵树（spawnSync 短阻塞可接受，/F 级联通常
+ *  <100ms）；其余平台保留 proc.kill() */
 export function stopManagedServer(): void {
   if (!managed) return;
   managed.stopped = true;
-  try { managed.proc.kill(); } catch { /* 已退出 */ }
+  const pid = managed.proc.pid;
+  try {
+    if (process.platform === 'win32' && pid) spawnSync('taskkill', treeKillArgs(pid), { windowsHide: true, stdio: 'ignore' });
+    else managed.proc.kill();
+  } catch { /* 已退出 */ }
   managed = undefined;
+}
+
+/** 等旧服务从端口消失（stopManagedServer 后调用，最长 5s）：taskkill 级联与端口释放都有延迟，
+ *  旧进程未死透就拉新进程会让新进程「端口占用秒退」——历史重启必败的第二重根因 */
+async function waitForPortFree(port: number, maxMs = 5000): Promise<void> {
+  const deadline = Date.now() + maxMs;
+  while (Date.now() < deadline) {
+    const h = await probeMemoryHealth(`http://127.0.0.1:${port}`, 800);
+    if (!h.healthy) return;
+    await new Promise((r) => setTimeout(r, 300));
+  }
 }
 
 /** LCB 优雅关闭钩子注册点（index.ts shutdown 调用） */
@@ -278,7 +305,7 @@ function vlmProvider(p: MemoryModelConfig['provider']): string {
  *    POST 不拼接）；Key 不回退主块（rerank 常是另一家厂商，回退会埋错凭证）。 */
 export function renderOvConf(
   model: MemoryModelConfig,
-  opts: { workspaceDir: string; port: number; rootApiKey?: string },
+  opts: { workspaceDir: string; port: number; rootApiKey?: string; host?: string },
 ): { conf: Record<string, unknown>; rootApiKey: string } {
   const rootApiKey = opts.rootApiKey ?? randomBytes(24).toString('hex');
   const conf: Record<string, unknown> = {
@@ -300,7 +327,10 @@ export function renderOvConf(
       api_key: model.apiKey ?? '',
     },
     server: {
-      host: '127.0.0.1',
+      // 与 spawn --host 同源（opts.host ← memoryBindHost(memory)，缺省 127.0.0.1）。历史缺陷：
+      // 此处恒写 127.0.0.1 且 CLI --host 硬编码同值——CLI 参数优先级更高，用户在 Studio 把
+      // server.host 改成 0.0.0.0 会被静默盖掉；配置化后两处取同一解析值，不再相互矛盾
+      host: opts.host ?? '127.0.0.1',
       port: opts.port,
       root_api_key: rootApiKey,
     },
@@ -474,9 +504,9 @@ const SLOW_START_MAX_MS = 600_000;
 /** launchManagedAndWait 的结果：ready=就绪；crashed=进程已放弃（崩溃超限/被停）；二者皆否 = 慢启动 */
 export interface LaunchOutcome { ready: boolean; crashed: boolean; detail: string; port: number }
 
-async function launchManagedAndWait(bin: string, confPath: string, port: number, external = false, opts: { budgetRounds?: number } = {}): Promise<LaunchOutcome> {
+async function launchManagedAndWait(bin: string, confPath: string, port: number, external = false, opts: { budgetRounds?: number; host?: string } = {}): Promise<LaunchOutcome> {
   const budget = opts.budgetRounds ?? PROBE_BUDGET_ROUNDS;
-  spawnManaged(bin, confPath, port);
+  spawnManaged(bin, confPath, port, opts.host);
   for (let i = 1; i <= budget; i++) {
     await new Promise((r) => setTimeout(r, 1000));
     const h = await probeMemoryHealth(`http://127.0.0.1:${port}`, 1500);
@@ -528,18 +558,18 @@ function finalizeInstallState(steps: InstallStep[], err?: unknown): void {
   installState.finishedAt = new Date().toISOString();
 }
 
-async function stepStart(bin: string, confPath: string, opts: { forceRestart?: boolean } = {}): Promise<LaunchOutcome & { skipped: boolean }> {
+async function stepStart(bin: string, confPath: string, opts: { forceRestart?: boolean; host?: string } = {}): Promise<LaunchOutcome & { skipped: boolean }> {
   const port = readConfPort(confPath);
   // 已有受管实例：探活通即跳过（幂等重跑）；forceRestart（P1 保存即生效）则重启以应用新配置
   if (managed && !managed.stopped) {
     const h = await probeMemoryHealth(`http://127.0.0.1:${managed.port}`, 2000);
     if (h.healthy && !opts.forceRestart) {
-      return { skipped: true, ready: true, crashed: false, detail: `受管实例已在运行（127.0.0.1:${managed.port}）`, port: managed.port };
+      return { skipped: true, ready: true, crashed: false, detail: `受管实例已在运行（${managed.host}:${managed.port}）`, port: managed.port };
     }
     stopManagedServer();
-    await new Promise((r) => setTimeout(r, 1000)); // 端口释放窗口（TIME_WAIT）
+    await waitForPortFree(port); // 级联杀 + 端口释放窗口：旧进程未死透就拉新 = 新进程端口占用秒退
   }
-  const r = await launchManagedAndWait(bin, confPath, port);
+  const r = await launchManagedAndWait(bin, confPath, port, false, { host: opts.host });
   return { ...r, skipped: false };
 }
 
@@ -593,19 +623,22 @@ export async function runStartPipeline(opts: { configPath: string }): Promise<In
     set('locate', 'done', `服务：${bin}${external ? `；配置：${confPath}（外部，LCB 仅代为拉起、不改写）` : '；配置：受管 ov.conf'}`);
     // ② 拉起 + 探活（已有受管实例且探活通过 → skipped）
     set('launch', 'running');
+    const bindHost = await readMemoryHost(opts.configPath);
     let port = managed?.port;
     let needLaunch = true;
     if (managed && !managed.stopped) {
       const h = await probeMemoryHealth(`http://127.0.0.1:${managed.port}`, 2000);
       if (h.healthy) {
-        set('launch', 'skipped', `受管实例已在运行（127.0.0.1:${managed.port}）`);
+        set('launch', 'skipped', `受管实例已在运行（${managed.host}:${managed.port}）`);
         needLaunch = false;
       } else {
+        const deadPort = managed.port;
         stopManagedServer();
+        await waitForPortFree(deadPort); // 级联杀未死透就拉新 → 端口占用秒退（历史重启必败根因）
       }
     }
     if (needLaunch) {
-      const r = await launchManagedAndWait(bin, confPath, readConfPort(confPath), external);
+      const r = await launchManagedAndWait(bin, confPath, readConfPort(confPath), external, { host: bindHost });
       if (!r.ready) {
         if (r.crashed) {
           set('launch', 'failed', r.detail);
@@ -698,6 +731,8 @@ export async function ensureMemoryServiceRunning(opts: {
   mode?: string;
   trigger?: 'lcb-start';
   foregroundMs?: number;
+  /** 受管服务绑定地址（memory.host；缺省 127.0.0.1，0.0.0.0 = 局域网可访问） */
+  host?: string;
 }): Promise<MemoryAutoStartReport> {
   const trigger = opts.trigger ?? 'lcb-start';
   const foregroundMs = opts.foregroundMs ?? 60_000;
@@ -751,10 +786,11 @@ export async function ensureMemoryServiceRunning(opts: {
   const port = readConfPort(confPath);
   // 受管实例仍在但探不通（假活）→ 先回收再拉起，避免端口占用导致新进程秒退
   if (managed && !managed.stopped) {
+    const deadPort = managed.port;
     stopManagedServer();
-    await new Promise((r) => setTimeout(r, 1000));
+    await waitForPortFree(deadPort);
   }
-  const r = await launchManagedAndWait(bin, confPath, port, external, { budgetRounds: Math.max(5, Math.ceil(foregroundMs / 1000)) });
+  const r = await launchManagedAndWait(bin, confPath, port, external, { budgetRounds: Math.max(5, Math.ceil(foregroundMs / 1000)), host: opts.host });
   if (r.ready) {
     return finish({
       ready: true, started: true,
@@ -790,12 +826,12 @@ export async function ensureMemoryServiceRunning(opts: {
   }, 'starting');
 }
 
-function spawnManaged(bin: string, confPath: string, port: number): void {
-  const proc = spawn(bin, ['--config', confPath, '--host', '127.0.0.1', '--port', String(port)], {
+function spawnManaged(bin: string, confPath: string, port: number, host = '127.0.0.1'): void {
+  const proc = spawn(bin, managedServerArgs(confPath, port, host), {
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  managed = { proc, port, restarts: 0, stopped: false, confPath, startedAt: new Date().toISOString(), output: [] };
+  managed = { proc, port, host, restarts: 0, stopped: false, confPath, startedAt: new Date().toISOString(), output: [] };
   proc.on('exit', () => {
     if (!managed || managed.proc !== proc) return;
     if (managed.stopped) { managed = undefined; return; }
@@ -805,7 +841,7 @@ function spawnManaged(bin: string, confPath: string, port: number): void {
       console.warn(`[memory] 受管服务退出，${2}s 后自动重启（第 ${managed.restarts}/3 次）：${bin}`);
       setTimeout(() => {
         if (managed && !managed.stopped && managed.restarts <= 3) {
-          try { spawnManaged(bin, confPath, port); } catch (e) { console.error('[memory] 重启失败：', e); }
+          try { spawnManaged(bin, confPath, port, host); } catch (e) { console.error('[memory] 重启失败：', e); }
         }
       }, 2000);
     } else {
@@ -1231,6 +1267,16 @@ async function readMemoryAccount(configPath: string): Promise<string | undefined
   } catch { return undefined; }
 }
 
+/** 读 config.yaml 的受管服务绑定地址（memoryBindHost 解析，缺省 127.0.0.1；损坏配置降级缺省不抛）。
+ *  安装/启动两条流水线与启动自举三条拉起路径共用同一解析——spawn --host 与 ov.conf server.host
+ *  永远取同一值（历史缺陷：--host 硬编码 127.0.0.1，用户改 ov.conf/Studio 的 server.host 无效） */
+async function readMemoryHost(configPath: string): Promise<string> {
+  try {
+    const { loadConfig } = await import('./config.js');
+    return memoryBindHost(loadConfig(configPath).memory);
+  } catch { return '127.0.0.1'; }
+}
+
 export interface InstallOptions {
   configPath: string;
   /** memory.model（渲染 ov.conf 的模型三件套）；缺失时若受管 conf 已存在则沿用现有（重跑场景） */
@@ -1280,6 +1326,8 @@ export async function runInstall(opts: InstallOptions): Promise<InstallState> {
   try {
     // 首装生成的 root_api_key（conf 步骤产出，⑥ 回写消费；重装/沿用场景为 undefined）
     let firstInstallKey: string | undefined;
+    // 受管服务绑定地址（memory.host）：渲染 ov.conf server.host 与 spawn --host 同源（缺省 127.0.0.1）
+    const bindHost = await readMemoryHost(opts.configPath);
     // ① uv
     set('runtime', 'running');
     let uv = await detectUv();
@@ -1314,6 +1362,7 @@ export async function runInstall(opts: InstallOptions): Promise<InstallState> {
         workspaceDir: join(MEMORY_MANAGED_DIR, 'data'),
         port,
         rootApiKey: prevRootKey,
+        host: bindHost,
       });
       mkdirSync(MEMORY_MANAGED_DIR, { recursive: true });
       mkdirSync(join(MEMORY_MANAGED_DIR, 'data'), { recursive: true });
@@ -1324,7 +1373,7 @@ export async function runInstall(opts: InstallOptions): Promise<InstallState> {
     }
     // ④ 拉起
     set('start', 'running');
-    const st = await stepStart(svc.bin, MANAGED_OV_CONF, { forceRestart: opts.forceRestart });
+    const st = await stepStart(svc.bin, MANAGED_OV_CONF, { forceRestart: opts.forceRestart, host: bindHost });
     if (!st.ready) {
       if (st.crashed) {
         set('start', 'failed', st.detail);
