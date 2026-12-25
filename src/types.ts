@@ -174,26 +174,67 @@ export interface MemoryModelConfig {
   /** rerank Key（独立，不沿用主块） */
   rerankApiKey?: string;
 }
+/**
+ * 远程接入侧（memory.remote 子段）：别人搭建的远程 OpenViking「纯连接接入」——只配连接，
+ * LCB 不签发、不代管、不装服务；key 原样静态下发全部身份，api_key 模式下身份由 key 自带
+ * （服务端剥除 Account/User 声明头），identityMap 多身份隔离在该形态下不生效。
+ * endpoint 为 API base（如 https://ov.example.com，不带 /mcp）：探活走 base + /health，
+ * MCP 端点为 base + /mcp，插件/SDK 全部 REST 走 base。
+ */
+export interface MemoryRemoteConfig {
+  /** 远程服务 API base（http(s):// 开头，不带 /mcp） */
+  endpoint: string;
+  /** 远程实例签发的 key（root key / user key 均可；缺省 = 依赖 dev 模式或外部文件凭证通道） */
+  apiKey?: string;
+  /** OPENVIKING_ACCOUNT 账号轴（可选；api_key 模式身份由 key 自带，仅 dev 模式下发与页面展示消费） */
+  account?: string;
+}
+/** 本机受管侧（memory.embedded 子段）：原平铺字段归拢——与 remote 段并存时各侧各值互不覆盖；
+ *  未配置该段时全部回落顶层平铺字段（存量配置零迁移） */
+export interface MemoryEmbeddedConfig {
+  /** 受管服务绑定地址（缺省 127.0.0.1 = 仅本机；0.0.0.0 = 局域网可访问） */
+  host?: string;
+  /** 本地 root key（embedded 激活时 Admin API 自动签发 per-bot user key 用） */
+  apiKey?: string;
+  /** 服务 pin 版本 */
+  version?: string;
+  /** 记忆模型（渲染 ov.conf；渲染永远是本机侧的事，与激活开关无关） */
+  model?: MemoryModelConfig;
+}
 /** 长期记忆段（整体可选；生命周期方案 §6）：缺省/enabled=false = 零开销——不下发 env、不注入插件、
  *  不产生告警，LCB 行为与无此段完全一致（总验收「可插拔」条款）。热生效：env 下发与插件装配均每任务
- *  现读，改盘后下一条消息即生效（常驻进程经配置指纹回收重建） */
+ *  现读，改盘后下一条消息即生效（常驻进程经配置指纹回收重建）。
+ *  双侧并存 + 单激活（v0.x）：embedded（本机受管实例）与 remote（远程纯连接接入）可同时配置，
+ *  active 开关决定当前激活哪一侧——env 下发（OPENVIKING_URL/API_KEY）、密钥策略（embedded=Admin API
+ *  自动签发 / remote=静态直发）、hooks 写入目标、启动自举拉起谁，全部跟随激活侧。 */
 export interface MemoryConfig {
   /** 总开关；缺省 false。开启后：所有 bot 下发 OPENVIKING_* ns env + 记忆插件自动注入（含 deputy，§6.9） */
   enabled: boolean;
-  /** embedded（B3 落地：LCB 受管本地服务）/ remote（B1 起可用：外部已跑的 server） */
+  /** 激活侧开关（v0.x 新增；与旧 mode 字段同义——normalizeMemory 保证 mode 恒等于 active，
+   *  二者任写其一即可，同时出现以 active 为准。缺省 remote = 沿用旧版行为） */
+  active?: 'embedded' | 'remote';
+  /** embedded（B3 落地：LCB 受管本地服务）/ remote（B1 起可用：外部已跑的 server）。
+   *  兼容字段：normalizeMemory 同步为 active 的别名，运行时消费方读 active（memoryActiveSide） */
   mode: 'embedded' | 'remote';
-  /** 服务与插件 pin 版本（B3 安装器消费；B1 仅记录回显） */
+  /** 本机受管侧（可选段；缺省回落顶层平铺 host/api_key/version/model） */
+  embedded?: MemoryEmbeddedConfig;
+  /** 远程接入侧（可选段；缺省回落顶层平铺 endpoint/api_key/account） */
+  remote?: MemoryRemoteConfig;
+  /** 服务与插件 pin 版本（B3 安装器消费；B1 仅记录回显）。兼容字段：embedded 段配置时优先读 embedded.version */
   version?: string;
-  /** remote 模式的 server 地址；embedded 由 LCB 分配后回写。缺省 http://127.0.0.1:1933 */
+  /** remote 模式的 server 地址；embedded 由 LCB 分配后回写。缺省 http://127.0.0.1:1933。
+   *  兼容字段：语义随激活侧——embedded 激活时是受管服务端点（安装器回写承载），
+   *  remote 激活时回落为远程端点（remote.endpoint 优先） */
   endpoint?: string;
   /** 受管服务绑定地址（embedded 模式消费；缺省 127.0.0.1 = 仅本机）。设 0.0.0.0 = 局域网其他
    *  设备可访问 1933（API/Studio 有 key 与登录保护，但须自行放行防火墙入站、重启 LCB 生效）。
-   *  spawn --host 与 ov.conf server.host 同源取此值；remote 模式不消费 */
+   *  spawn --host 与 ov.conf server.host 同源取此值；remote 模式不消费。兼容字段：embedded.host 优先 */
   host?: string;
-  /** OPENVIKING_ACCOUNT（全局账号轴）；缺省 "lcb" */
+  /** OPENVIKING_ACCOUNT（全局账号轴）；缺省 "lcb"。兼容字段：remote.account / embedded 段未涉及时回落此值 */
   account?: string;
   /** OPENVIKING_API_KEY：root key 只进 LCB 侧（配置盘 + 子进程 env），永不出现在浏览器/日志。
-   *  dev 模式服务可为空；Admin API user key 自动签发落地前先承接手填值（B1-4 演进） */
+   *  dev 模式服务可为空；Admin API user key 自动签发落地前先承接手填值（B1-4 演进）。
+   *  兼容字段：语义随激活侧——读取一律走 memoryApiKey（embedded.apiKey / remote.apiKey 优先） */
   apiKey?: string;
   /** 记忆模型（B2 消费；与厂商档案零耦合） */
   model?: MemoryModelConfig;

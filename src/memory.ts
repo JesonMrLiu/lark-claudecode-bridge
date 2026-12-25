@@ -14,7 +14,7 @@
 //   root key）。0.5.0 实测：seed 被忽略、key 非确定性、重复创建 409——重签接口为
 //   POST /api/v1/admin/accounts/{account}/users/{uid}/key，详见 ensureMemoryUserKeys 注释
 import { createHash } from 'node:crypto';
-import type { MemoryConfig } from './types.js';
+import type { MemoryConfig, MemoryModelConfig } from './types.js';
 
 /** 记忆插件名（§6.9 自动注入目标；与 ~/.claude 侧 installed_plugins.json 键
  *  "openviking-memory@openviking" 的 @ 前段一致——discoverPlugins 的 name 口径） */
@@ -37,22 +37,56 @@ export const WEB_USER_ID = 'web';
  *  cli_xxx 用户。需要隔离时在配置页把某台机器人显式关联到其他用户即可（identityMap 优先级更高） */
 export const DEFAULT_MEMORY_UID = 'main';
 
-/** memory 段的生效账号（缺省 DEFAULT_MEMORY_ACCOUNT；显式配置优先） */
-export function memoryAccount(memory: Pick<MemoryConfig, 'account'>): string {
+/**
+ * 激活侧开关解析（双侧并存 + 单激活的唯一真相）：normalizeMemory 保证 active===mode（二者任写
+ * 其一，active 优先）；手工构造的 MemoryConfig（旧测试/代码）只有 mode 时回落 mode，全缺省 remote
+ * （与 normalizeMemory 缺省一致）。env 下发、密钥策略、探活目标、启动自举全部经本函数判定激活侧
+ */
+export function memoryActiveSide(memory: { active?: MemoryConfig['active']; mode?: MemoryConfig['mode'] }): 'embedded' | 'remote' {
+  return memory.active ?? memory.mode ?? 'remote';
+}
+
+/** memory 段的生效账号（激活侧感知：remote 激活时 remote.account > 平铺 account > 缺省；
+ *  embedded 激活时平铺 account > 缺省）。缺省 DEFAULT_MEMORY_ACCOUNT */
+export function memoryAccount(memory: Pick<MemoryConfig, 'account'> & Partial<Pick<MemoryConfig, 'active' | 'mode' | 'remote'>>): string {
+  if (memoryActiveSide(memory) === 'remote' && memory.remote?.account?.trim()) return memory.remote.account.trim();
   return memory.account?.trim() || DEFAULT_MEMORY_ACCOUNT;
 }
 
-/** memory 段的生效端点（remote 显式配置 > 缺省回环）。参数放宽为 Pick——渲染客户端接入配置
- *  （ovcli.conf 骨架）等场景只有 endpoint/account 子集，只读 endpoint 的纯函数不该要求全段 */
-export function memoryEndpoint(memory: Pick<MemoryConfig, 'endpoint'>): string {
+/** memory 段的生效端点（激活侧感知）：remote 激活时 remote.endpoint（API base，不带 /mcp）>
+ *  平铺 endpoint > 缺省回环；embedded 激活时平铺 endpoint（安装器回写承载）> 缺省回环。
+ *  参数放宽为 Pick——渲染客户端接入配置（ovcli.conf 骨架）等场景只有 endpoint/account 子集，
+ *  只读 endpoint 的纯函数不该要求全段 */
+export function memoryEndpoint(memory: Pick<MemoryConfig, 'endpoint'> & Partial<Pick<MemoryConfig, 'active' | 'mode' | 'remote'>>): string {
+  if (memoryActiveSide(memory) === 'remote') return memory.remote?.endpoint?.trim() || memory.endpoint?.trim() || DEFAULT_MEMORY_ENDPOINT;
   return memory.endpoint?.trim() || DEFAULT_MEMORY_ENDPOINT;
 }
 
-/** memory 段的受管服务绑定地址（缺省 127.0.0.1 = 仅本机）：B3 spawn --host 与 ov.conf
- *  server.host 渲染共用同一解析，两处永不矛盾。设 0.0.0.0 = 局域网其他设备可访问 1933
- *  （自行放行防火墙入站、重启 LCB 生效；remote 模式不消费此值）。纯函数 exported 便于单测 */
-export function memoryBindHost(memory?: Pick<MemoryConfig, 'host'>): string {
-  return memory?.host?.trim() || '127.0.0.1';
+/** memory 段生效 API key（激活侧感知，读取一律走本函数而非直接读 memory.apiKey）：
+ *  embedded 激活 = embedded.apiKey > 平铺 api_key（本地 root key，Admin API 签发用）；
+ *  remote 激活 = remote.apiKey > 平铺 api_key（远程实例签发的 key，root/user 均可，原样静态直发） */
+export function memoryApiKey(memory: Pick<MemoryConfig, 'apiKey'> & Partial<Pick<MemoryConfig, 'active' | 'mode' | 'embedded' | 'remote'>>): string | undefined {
+  if (memoryActiveSide(memory) === 'remote') return memory.remote?.apiKey?.trim() || memory.apiKey?.trim() || undefined;
+  return memory.embedded?.apiKey?.trim() || memory.apiKey?.trim() || undefined;
+}
+
+/** 安装流水线消费的本机侧模型（渲染 ov.conf 永远是本机侧的事，与激活开关无关）：
+ *  embedded.model > 平铺 model（存量配置零迁移） */
+export function memoryEmbeddedModel(memory?: Pick<MemoryConfig, 'model'> & Partial<Pick<MemoryConfig, 'embedded'>>): MemoryModelConfig | undefined {
+  return memory?.embedded?.model ?? memory?.model;
+}
+
+/** 安装流水线消费的本机侧服务 pin 版本：embedded.version > 平铺 version */
+export function memoryEmbeddedVersion(memory?: Pick<MemoryConfig, 'version'> & Partial<Pick<MemoryConfig, 'embedded'>>): string | undefined {
+  return memory?.embedded?.version ?? memory?.version;
+}
+
+/** memory 段的受管服务绑定地址（embedded 激活时 embedded.host > 平铺 host > 缺省；缺省
+ *  127.0.0.1 = 仅本机）：B3 spawn --host 与 ov.conf server.host 渲染共用同一解析，两处永不矛盾。
+ *  设 0.0.0.0 = 局域网其他设备可访问 1933（自行放行防火墙入站、重启 LCB 生效；remote 激活不消费此值）。
+ *  纯函数 exported 便于单测 */
+export function memoryBindHost(memory?: Pick<MemoryConfig, 'host'> & Partial<Pick<MemoryConfig, 'active' | 'mode' | 'embedded'>>): string {
+  return memory?.embedded?.host?.trim() || memory?.host?.trim() || '127.0.0.1';
 }
 
 /**
@@ -139,8 +173,10 @@ export interface MemoryHealth {
  * OpenViking server 探活（GET {endpoint}/health）：B1 启动检查、B2 状态区状态灯、B3 受管进程
  * 崩溃检测共用。短超时（缺省 2s）——探活走消息处理路径时不能拖住任务。Node 18+ 原生 fetch；
  * 失败（网络/超时/非 200/JSON 异常）一律收敛为 { healthy: false, detail }，不抛出。
+ * apiKey 可选（远程接入加固）：远程实例 /health 若启用鉴权，带 X-API-Key 才不误报「auth」；
+ * 本机 dev 回环服务不传也无碍（X-API-Key 对 dev 服务是未知名 header，服务端忽略）。
  */
-export async function probeMemoryHealth(endpoint: string, timeoutMs = 2000): Promise<MemoryHealth> {
+export async function probeMemoryHealth(endpoint: string, timeoutMs = 2000, apiKey?: string): Promise<MemoryHealth> {
   const url = `${endpoint.replace(/\/+$/, '')}/health`;
   // host/port 仅用于失败文案定位（如「127.0.0.1:1933 无进程监听」）；URL 非法时留空
   const { hostname, port } = (() => { try { return new URL(url); } catch { return { hostname: '', port: '' }; } })();
@@ -148,7 +184,10 @@ export async function probeMemoryHealth(endpoint: string, timeoutMs = 2000): Pro
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { signal: controller.signal });
+    const res = await fetch(url, {
+      signal: controller.signal,
+      ...(apiKey ? { headers: { 'X-API-Key': apiKey } } : {}),
+    });
     if (!res.ok) {
       // 401/403 单列：api_key 模式 key 不匹配与服务未运行是完全不同的处置路径
       if (res.status === 401 || res.status === 403) {
@@ -218,7 +257,7 @@ export function createMemoryProvider(config: BridgeConfigLike, userKeys: Readonl
   let ensureFn: (() => Promise<void>) | undefined;
   return {
     isHealthy: () => (config.memory?.enabled
-      ? probeMemoryHealth(memoryEndpoint(config.memory))
+      ? probeMemoryHealth(memoryEndpoint(config.memory), 2000, memoryApiKey(config.memory))
       : Promise.resolve({ healthy: false, detail: 'memory 段未开启' })),
     namespacesFor: (appId: string) => ({
       account: config.memory ? memoryAccount(config.memory) : DEFAULT_MEMORY_ACCOUNT,
@@ -269,6 +308,10 @@ export interface MemoryKeyOutcome {
  *     与读回两级回退就是为消灭这个死循环（服务重启、root key 轮换、一键初始化重建用户都会踩）。
  *  ③ 服务端只认**已存在的账号**：账号不存在时 Admin API 一律 404「Account not found」，故签发前
  *     先确保账号存在（ensureRemoteAccount，缺账号自动创建）。
+ *
+ * 双侧并存（v0.x）：本函数是 **embedded 激活侧的签发路径**（Admin API + 本地 root key）。
+ * remote 激活侧走「纯连接」语义——不探测不签发，remote key 原样静态直发（index.ts 的
+ * refreshMemoryKeysInner 分支承担），不会进入本函数。
  */
 export async function ensureMemoryUserKeys(
   memory: MemoryConfig,
@@ -277,7 +320,7 @@ export async function ensureMemoryUserKeys(
 ): Promise<Map<string, MemoryKeyOutcome>> {
   const out = new Map<string, MemoryKeyOutcome>();
   const base = memoryEndpoint(memory).replace(/\/+$/, '');
-  const health = await probeMemoryHealth(memoryEndpoint(memory), timeoutMs);
+  const health = await probeMemoryHealth(memoryEndpoint(memory), timeoutMs, memoryApiKey(memory));
   // 输入 id（appId 或 web 等非 bot 身份）→ 生效 uid；共享映射在此收敛，同一 uid 只签一次
   const resolved = appIds.map((id) => ({ id, uid: resolveMemoryUid(memory, id) }));
   const distinctUids = [...new Set(resolved.map((r) => r.uid))];
@@ -294,10 +337,10 @@ export async function ensureMemoryUserKeys(
     return out;
   }
   const account = memoryAccount(memory);
-  const rootKey = memory.apiKey;
+  const rootKey = memoryApiKey(memory);
   if (!rootKey) {
     for (const { id } of resolved) {
-      out.set(id, { appId: id, uid: resolveMemoryUid(memory, id), error: '服务为 api_key 模式但 memory.api_key（root key）未配置：无法签发 user key，请先在 memory 段配置 root key' });
+      out.set(id, { appId: id, uid: resolveMemoryUid(memory, id), error: '服务为 api_key 模式但生效 root key 未配置（memoryApiKey 激活侧解析为空）：无法签发 user key，请先在 memory 段（embedded.api_key / api_key）配置 root key' });
     }
     return out;
   }

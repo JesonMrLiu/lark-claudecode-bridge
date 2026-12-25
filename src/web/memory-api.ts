@@ -4,7 +4,7 @@
 import type { BridgeConfig } from '../types.js';
 import { existsSync } from 'node:fs';
 import {
-  DEFAULT_MEMORY_ENDPOINT, MEMORY_PLUGIN_NAME, memoryEndpoint, probeMemoryHealth,
+  DEFAULT_MEMORY_ENDPOINT, MEMORY_PLUGIN_NAME, memoryActiveSide, memoryApiKey, memoryEndpoint, probeMemoryHealth,
 } from '../memory.js';
 import {
   EXTERNAL_OV_CONF, MANAGED_OV_CONF, OVCLI_CONF, classifyClientConf, detectUv, getMemoryAutoStartReport, isManagedRunning, locateMemoryPlugin, managedStartedAt, resolveServerBin,
@@ -44,9 +44,19 @@ async function detectInstallSummary(): Promise<Record<string, unknown>> {
 /** GET /api/memory/status 响应：服务探活 + 插件加载状态 + per-bot ns 摘要（全部只读） */
 export async function memoryStatus(config: BridgeConfig): Promise<Record<string, unknown>> {
   const memory = config.memory;
-  // 探活始终执行（未开启也探）：用户「配好 endpoint 还没开」时页面即能预览服务状态
+  // 激活侧感知：探活目标 = 生效端点（remote=remote.endpoint>平铺；embedded=平铺承载），
+  // 生效 key 一并带上（远程实例 /health 启用鉴权时不误报 auth；本机 dev 忽略该 header）
+  const side = memory ? memoryActiveSide(memory) : 'remote';
   const endpoint = memory ? memoryEndpoint(memory) : DEFAULT_MEMORY_ENDPOINT;
-  const health = await probeMemoryHealth(endpoint);
+  const activeKey = memory ? memoryApiKey(memory) : undefined;
+  const health = await probeMemoryHealth(endpoint, 2000, activeKey);
+  // 双侧探活（页面「对侧状态」灯）：切侧前先看对面活不活。非激活侧已配置端点才探，
+  // 短超时并行，不拖慢 status。embedded 侧端点以平铺字段为承载（安装器回写域）
+  const embeddedEndpoint = memory?.endpoint?.trim() || DEFAULT_MEMORY_ENDPOINT;
+  const remoteEndpoint = memory?.remote?.endpoint?.trim();
+  const inactiveHealth = await (side === 'embedded'
+    ? (remoteEndpoint ? probeMemoryHealth(remoteEndpoint, 1500, memory?.remote?.apiKey) : Promise.resolve(null))
+    : probeMemoryHealth(embeddedEndpoint, 1500, memory?.embedded?.apiKey ?? memory?.apiKey));
   // 插件检测与 executeTask 装配同口径（locateMemoryPlugin 三渠道定位；managed 副本未被引用
   // 不计入——运行时不会加载它，报了会与实际装配错位）。历史缺陷：只看 marketplace 自动发现，
   // CLI 卸载清掉登记后，config.yaml 显式引用仍在正常工作的插件被误报「未安装」
@@ -80,11 +90,32 @@ export async function memoryStatus(config: BridgeConfig): Promise<Record<string,
       ? {
         enabled: memory.enabled,
         mode: memory.mode,
+        // 激活侧开关 + 生效端点（active 与 mode 同步；endpoint 字段保持平铺承载语义，表单绑定不受影响）
+        active: side,
+        effectiveEndpoint: endpoint,
         ...(memory.endpoint ? { endpoint: memory.endpoint } : { endpoint: DEFAULT_MEMORY_ENDPOINT }),
         ...(memory.version ? { version: memory.version } : {}),
         ...(memory.account ? { account: memory.account } : {}),
         ...(memory.granularity ? { granularity: memory.granularity } : {}),
-        apiKey: maskSecret(memory.apiKey),
+        // 生效 key（激活侧感知）+ 双侧配置摘要（脱敏）——前端「当前使用」切换与远程表单的数据源
+        apiKey: maskSecret(activeKey),
+        ...(memory.remote ? {
+          remote: {
+            configured: true,
+            endpoint: memory.remote.endpoint,
+            apiKey: maskSecret(memory.remote.apiKey),
+            ...(memory.remote.account ? { account: memory.remote.account } : {}),
+          },
+        } : {}),
+        ...(memory.embedded ? {
+          embedded: {
+            configured: true,
+            ...(memory.embedded.host ? { host: memory.embedded.host } : {}),
+            apiKey: maskSecret(memory.embedded.apiKey),
+            ...(memory.embedded.version ? { version: memory.embedded.version } : {}),
+            ...(memory.embedded.model?.provider ? { provider: memory.embedded.model.provider } : {}),
+          },
+        } : {}),
         model: memory.model
           ? {
             ...(memory.model.provider ? { provider: memory.model.provider } : {}),
@@ -114,12 +145,21 @@ export async function memoryStatus(config: BridgeConfig): Promise<Record<string,
       }
       : { enabled: false, mode: 'remote', endpoint: DEFAULT_MEMORY_ENDPOINT },
     health,
-    // auth_mode 语义提示（页面直出）：dev=本机回环免鉴权（身份经 X-OpenViking-User header 隔离）；
-    // api_key=user key 已由 LCB 自动签发（B1）——key 明细不出进程
+    // 双侧探活摘要（页面双灯）：激活侧 = health；对侧已配置端点才出现在响应里
+    sides: {
+      embedded: { endpoint: embeddedEndpoint, active: side === 'embedded', ...(side !== 'embedded' && inactiveHealth ? { health: inactiveHealth } : {}) },
+      ...(remoteEndpoint ? { remote: { endpoint: remoteEndpoint, active: side === 'remote', ...(side !== 'remote' && inactiveHealth ? { health: inactiveHealth } : {}) } } : {}),
+    },
+    // auth_mode 语义提示（页面直出，随激活侧分叉）：dev=免鉴权（身份经 X-OpenViking-User header 隔离）；
+    // embedded api_key=user key 已由 LCB 自动签发；remote api_key=静态 key 直发（身份由 key 自带）
     authNote: health.authMode === 'api_key'
-      ? 'api_key 模式：LCB 已为每个机器人自动签发独立 user key（root key 不出本进程）'
+      ? (side === 'remote'
+        ? '远程 api_key 模式：静态 key 直发（身份由 key 自带），LCB 不签发不代管；identityMap 多身份隔离在该形态不生效'
+        : 'api_key 模式：LCB 已为每个机器人自动签发独立 user key（root key 不出本进程）')
       : health.authMode === 'dev'
-        ? 'dev 模式（本机默认）：服务仅回环可达、免鉴权，机器人身份经命名空间 header 隔离'
+        ? (side === 'remote'
+          ? '远程 dev 模式：免鉴权，机器人身份经命名空间 header 隔离'
+          : 'dev 模式（本机默认）：服务仅回环可达、免鉴权，机器人身份经命名空间 header 隔离')
         : undefined,
     plugin,
     // 安装摘要（页面据此渲染「一键安装 / 启动服务 / 停止」唯一主行动，消除状态与动作错位）

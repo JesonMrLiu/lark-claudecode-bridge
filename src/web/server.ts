@@ -45,6 +45,7 @@ import {
   createMemoryUser, deleteMemoryUser, initMemoryUsers, listMemoryUsers, resetUserKey, revealRootKey, revealUserKey,
 } from './memory-users-api.js';
 import { MANAGED_OV_CONF, getInstallState, runInstall, runStartPipeline, stopManagedServer } from '../memory-installer.js';
+import { memoryEmbeddedModel, memoryEmbeddedVersion } from '../memory.js';
 import {
   checkLarkCliAuth,
   checkLarkCliLatest,
@@ -508,7 +509,8 @@ async function handle(
     let saved: { apiKey?: string; embeddingApiKey?: string; queryPlannerApiKey?: string; rerankApiKey?: string } | undefined;
     if (!firstRun) {
       try {
-        const model = loadConfig(ctx.configPath).memory?.model;
+        // 已保存值取本机侧模型（embedded.model > 平铺 model），与「本地OV模型配置」卡的读写口径一致
+        const model = memoryEmbeddedModel(loadConfig(ctx.configPath).memory);
         saved = {
           apiKey: model?.apiKey,
           embeddingApiKey: model?.embeddingApiKey,
@@ -569,16 +571,18 @@ async function handle(
     try {
       const config = loadConfig(ctx.configPath);
       // 首装前置校验（同步 400，不让用户撞「生成服务配置」步骤失败才发现缺模型）：
-      // 受管 conf 不存在 = 首装，必须有三件套；conf 已存在 = 重跑/修复，沿用现值放行
-      const m = config.memory?.model;
+      // 受管 conf 不存在 = 首装，必须有三件套；conf 已存在 = 重跑/修复，沿用现值放行。
+      // 模型取本机侧（memoryEmbeddedModel：embedded.model > 平铺 model）——渲染 ov.conf 永远是
+      // 本机侧的事，与激活开关无关
+      const m = memoryEmbeddedModel(config.memory);
       if (!existsSync(MANAGED_OV_CONF) && (!m || !m.apiBase || !m.vlmModel || !m.embeddingModel)) {
-        return json(res, 400, { error: '首装需要记忆模型三件套（API 端点 / 提炼模型 / 向量模型）——请先在「模型配置」卡填写并保存，再执行安装' });
+        return json(res, 400, { error: '首装需要记忆模型三件套（API 端点 / 提炼模型 / 向量模型）——请先在「本地OV模型配置」卡填写并保存，再执行安装' });
       }
       // 模型三件套取自 memory 段（页面通常已保存过表单）；缺省也允许（沿用现有受管 conf 重跑场景）
       void runInstall({
         configPath: ctx.configPath,
-        model: config.memory?.model,
-        pin: config.memory?.version,
+        model: m,
+        pin: memoryEmbeddedVersion(config.memory),
       });
       return json(res, 200, { ok: true, started: true, note: '流水线后台执行中，轮询 /api/memory/install/status 查看进度' });
     } catch (e) {
@@ -607,8 +611,9 @@ async function handle(
     if (getInstallState().running) return json(res, 409, { error: '流水线执行中，请等待当前流程完成' });
     try {
       const config = loadConfig(ctx.configPath);
-      if (!config.memory?.model) return json(res, 400, { error: '记忆模型未配置——请先在「模型配置」卡填写并保存' });
-      void runInstall({ configPath: ctx.configPath, model: config.memory.model, pin: config.memory.version, forceRestart: true });
+      // 模型取本机侧（embedded.model > 平铺 model）：apply 重渲染的是本机受管 ov.conf
+      if (!memoryEmbeddedModel(config.memory)) return json(res, 400, { error: '记忆模型未配置——请先在「本地OV模型配置」卡填写并保存' });
+      void runInstall({ configPath: ctx.configPath, model: memoryEmbeddedModel(config.memory), pin: memoryEmbeddedVersion(config.memory), forceRestart: true });
       return json(res, 200, { ok: true, started: true, note: '应用流水线后台执行中（重渲染配置 → 重启服务 → 校验插件），轮询 /api/memory/install/status 查看进度' });
     } catch (e) {
       return json(res, 400, { error: e instanceof Error ? e.message : String(e) });

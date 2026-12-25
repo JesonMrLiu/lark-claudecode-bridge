@@ -348,20 +348,64 @@ function normalizeAutostart(doc: Record<string, unknown>): { enabled?: boolean }
 }
 
 /**
- * 长期记忆段（整体可选；生命周期方案 §6.6）：enabled 缺省 false（零开销）；mode 缺省 remote——
- * embedded 由 B3 安装器接管（受管服务/自动分配端口），此前显式 remote 或缺省都指向外部已跑的
- * server。段内字段全部硬校验：enabled/mode 类型错会让「开关记忆」语义错位，endpoint 非法 URL
- * 会让探活/env 透传指向错误目标。缺省 enabled=false 时其余字段仍解析保存（用户先填表单后开启，
- * B2 配置页 [测试连接] 双绿门禁的前置形态）。
+ * 长期记忆段（整体可选；生命周期方案 §6.6）：enabled 缺省 false（零开销）；激活侧缺省 remote——
+ * embedded 由 B3 安装器接管（受管服务/自动分配端口），显式 remote 或缺省都指向外部已跑的 server。
+ * 双侧并存 + 单激活（v0.x）：embedded（memory.embedded 段，本机受管）与 remote（memory.remote 段，
+ * 远程纯连接接入）可同时配置，active 开关（旧 mode 字段为兼容别名，active 优先）决定当前激活哪侧；
+ * 段内未配置的字段回落顶层平铺字段（存量配置零迁移、行为不变）。段内字段全部硬校验：enabled/active
+ * 类型错会让「开关记忆」语义错位，endpoint 非法 URL 会让探活/env 透传指向错误目标。缺省 enabled=false
+ * 时其余字段仍解析保存（用户先填表单后开启，B2 配置页 [测试连接] 双绿门禁的前置形态）。
  */
+/** memory 段字符串字段解析（模块级：normalizeMemory 与 parseMemoryModel/双侧段解析共用）——
+ *  undefined/null → undefined；非字符串硬抛；空白串归一为 undefined */
+function strValue(v: unknown, key: string): string | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== 'string') throw new Error(`memory.${key} 必须为字符串，请检查 config.yaml`);
+  const t = v.trim();
+  return t ? t : undefined;
+}
+
+/** model 子段解析（平铺 memory.model 与 embedded.model 共用；双段并存时 embedded.model 优先供安装流水线）：
+ *  形状校验 + 透传——与厂商档案零耦合，不读 claude 段 */
+function parseMemoryModel(mm: Record<string, unknown>): MemoryModelConfig | undefined {
+  let provider: MemoryModelConfig['provider'];
+  const rawProvider = strValue(mm.provider, 'model.provider');
+  if (rawProvider) {
+    if (rawProvider !== 'glm' && rawProvider !== 'volcengine' && rawProvider !== 'openai-compatible' && rawProvider !== 'ollama') {
+      throw new Error(`memory.model.provider 必须为 glm / volcengine / openai-compatible / ollama（当前值：${rawProvider}），请检查 config.yaml`);
+    }
+    provider = rawProvider;
+  }
+  const model: MemoryModelConfig = {
+    ...(provider ? { provider } : {}),
+    ...(strValue(mm.api_base, 'model.api_base') ? { apiBase: strValue(mm.api_base, 'model.api_base')! } : {}),
+    ...(strValue(mm.api_key, 'model.api_key') ? { apiKey: strValue(mm.api_key, 'model.api_key')! } : {}),
+    ...(strValue(mm.vlm_model, 'model.vlm_model') ? { vlmModel: strValue(mm.vlm_model, 'model.vlm_model')! } : {}),
+    ...(strValue(mm.embedding_model, 'model.embedding_model') ? { embeddingModel: strValue(mm.embedding_model, 'model.embedding_model')! } : {}),
+    // 双端点拆分（最终方案 §五-P2）：向量块独立端点/Key，缺省沿用主块（渲染 ov.conf 时回退）
+    ...(strValue(mm.embedding_api_base, 'model.embedding_api_base') ? { embeddingApiBase: strValue(mm.embedding_api_base, 'model.embedding_api_base')! } : {}),
+    ...(strValue(mm.embedding_api_key, 'model.embedding_api_key') ? { embeddingApiKey: strValue(mm.embedding_api_key, 'model.embedding_api_key')! } : {}),
+    // 意图模型块（query_planner，可选）：模型名 = 触发开关；端点/Key 留空沿用主块
+    ...(strValue(mm.query_planner_model, 'model.query_planner_model') ? { queryPlannerModel: strValue(mm.query_planner_model, 'model.query_planner_model')! } : {}),
+    ...(strValue(mm.query_planner_api_base, 'model.query_planner_api_base') ? { queryPlannerApiBase: strValue(mm.query_planner_api_base, 'model.query_planner_api_base')! } : {}),
+    ...(strValue(mm.query_planner_api_key, 'model.query_planner_api_key') ? { queryPlannerApiKey: strValue(mm.query_planner_api_key, 'model.query_planner_api_key')! } : {}),
+    // Rerank 块（可选）：三件齐全才被 renderOvConf 渲染（此处仅形状透传，渲染层硬门禁）
+    ...(strValue(mm.rerank_model, 'model.rerank_model') ? { rerankModel: strValue(mm.rerank_model, 'model.rerank_model')! } : {}),
+    ...(strValue(mm.rerank_api_base, 'model.rerank_api_base') ? { rerankApiBase: strValue(mm.rerank_api_base, 'model.rerank_api_base')! } : {}),
+    ...(strValue(mm.rerank_api_key, 'model.rerank_api_key') ? { rerankApiKey: strValue(mm.rerank_api_key, 'model.rerank_api_key')! } : {}),
+  };
+  return Object.keys(model).length === 0 ? undefined : model;
+}
+
 export function normalizeMemory(doc: Record<string, unknown>): MemoryConfig | undefined {
   const raw = doc.memory;
   if (raw === undefined || raw === null) return undefined;
   if (typeof raw !== 'object') throw new Error('memory 必须为对象（含 enabled / mode / endpoint），请检查 config.yaml');
   const m = raw as {
-    enabled?: unknown; mode?: unknown; version?: unknown; endpoint?: unknown; host?: unknown;
+    enabled?: unknown; mode?: unknown; active?: unknown; version?: unknown; endpoint?: unknown; host?: unknown;
     account?: unknown; api_key?: unknown; model?: unknown; granularity?: unknown;
     identityMap?: unknown; displayNames?: unknown;
+    embedded?: unknown; remote?: unknown;
   };
   let enabled = false;
   if (m.enabled !== undefined && m.enabled !== null) {
@@ -377,12 +421,16 @@ export function normalizeMemory(doc: Record<string, unknown>): MemoryConfig | un
     }
     mode = m.mode;
   }
-  const str = (v: unknown, key: string): string | undefined => {
-    if (v === undefined || v === null) return undefined;
-    if (typeof v !== 'string') throw new Error(`memory.${key} 必须为字符串，请检查 config.yaml`);
-    const t = v.trim();
-    return t ? t : undefined;
-  };
+  // 激活侧开关（active 优先于旧 mode；双侧段只配置不开关 = 不切侧，沿用旧缺省 remote）
+  let active: MemoryConfig['active'];
+  if (m.active !== undefined && m.active !== null) {
+    if (m.active !== 'embedded' && m.active !== 'remote') {
+      throw new Error(`memory.active 必须为 embedded / remote（当前值：${String(m.active)}），请检查 config.yaml`);
+    }
+    active = m.active;
+  }
+  const side = active ?? mode;
+  const str = strValue;
   const version = str(m.version, 'version');
   const endpoint = str(m.endpoint, 'endpoint');
   if (endpoint && !/^https?:\/\//.test(endpoint)) {
@@ -403,34 +451,54 @@ export function normalizeMemory(doc: Record<string, unknown>): MemoryConfig | un
   let model: MemoryModelConfig | undefined;
   if (m.model !== undefined && m.model !== null) {
     if (typeof m.model !== 'object') throw new Error('memory.model 必须为对象（含 provider / api_base / api_key / vlm_model / embedding_model），请检查 config.yaml');
-    const mm = m.model as Record<string, unknown>;
-    let provider: MemoryModelConfig['provider'];
-    const rawProvider = str(mm.provider, 'model.provider');
-    if (rawProvider) {
-      if (rawProvider !== 'glm' && rawProvider !== 'volcengine' && rawProvider !== 'openai-compatible' && rawProvider !== 'ollama') {
-        throw new Error(`memory.model.provider 必须为 glm / volcengine / openai-compatible / ollama（当前值：${rawProvider}），请检查 config.yaml`);
-      }
-      provider = rawProvider;
+    model = parseMemoryModel(m.model as Record<string, unknown>);
+  }
+  // 本机受管侧段（embedded）：原平铺字段归拢——双段并存时各侧各值互不覆盖（运行时经 memoryApiKey/
+  // memoryBindHost/memoryEmbeddedModel 等激活侧感知助手取值，未配置的字段回落平铺值）
+  let embedded: MemoryConfig['embedded'];
+  if (m.embedded !== undefined && m.embedded !== null) {
+    if (typeof m.embedded !== 'object' || Array.isArray(m.embedded)) {
+      throw new Error('memory.embedded 必须为对象（含 host / api_key / version / model），请检查 config.yaml');
     }
-    model = {
-      ...(provider ? { provider } : {}),
-      ...(str(mm.api_base, 'model.api_base') ? { apiBase: str(mm.api_base, 'model.api_base')! } : {}),
-      ...(str(mm.api_key, 'model.api_key') ? { apiKey: str(mm.api_key, 'model.api_key')! } : {}),
-      ...(str(mm.vlm_model, 'model.vlm_model') ? { vlmModel: str(mm.vlm_model, 'model.vlm_model')! } : {}),
-      ...(str(mm.embedding_model, 'model.embedding_model') ? { embeddingModel: str(mm.embedding_model, 'model.embedding_model')! } : {}),
-      // 双端点拆分（最终方案 §五-P2）：向量块独立端点/Key，缺省沿用主块（渲染 ov.conf 时回退）
-      ...(str(mm.embedding_api_base, 'model.embedding_api_base') ? { embeddingApiBase: str(mm.embedding_api_base, 'model.embedding_api_base')! } : {}),
-      ...(str(mm.embedding_api_key, 'model.embedding_api_key') ? { embeddingApiKey: str(mm.embedding_api_key, 'model.embedding_api_key')! } : {}),
-      // 意图模型块（query_planner，可选）：模型名 = 触发开关；端点/Key 留空沿用主块
-      ...(str(mm.query_planner_model, 'model.query_planner_model') ? { queryPlannerModel: str(mm.query_planner_model, 'model.query_planner_model')! } : {}),
-      ...(str(mm.query_planner_api_base, 'model.query_planner_api_base') ? { queryPlannerApiBase: str(mm.query_planner_api_base, 'model.query_planner_api_base')! } : {}),
-      ...(str(mm.query_planner_api_key, 'model.query_planner_api_key') ? { queryPlannerApiKey: str(mm.query_planner_api_key, 'model.query_planner_api_key')! } : {}),
-      // Rerank 块（可选）：三件齐全才被 renderOvConf 渲染（此处仅形状透传，渲染层硬门禁）
-      ...(str(mm.rerank_model, 'model.rerank_model') ? { rerankModel: str(mm.rerank_model, 'model.rerank_model')! } : {}),
-      ...(str(mm.rerank_api_base, 'model.rerank_api_base') ? { rerankApiBase: str(mm.rerank_api_base, 'model.rerank_api_base')! } : {}),
-      ...(str(mm.rerank_api_key, 'model.rerank_api_key') ? { rerankApiKey: str(mm.rerank_api_key, 'model.rerank_api_key')! } : {}),
-    };
-    if (Object.keys(model).length === 0) model = undefined;
+    const e = m.embedded as Record<string, unknown>;
+    const eHost = str(e.host, 'embedded.host');
+    const eKey = str(e.api_key, 'embedded.api_key');
+    const eVer = str(e.version, 'embedded.version');
+    let eModel: MemoryModelConfig | undefined;
+    if (e.model !== undefined && e.model !== null) {
+      if (typeof e.model !== 'object') throw new Error('memory.embedded.model 必须为对象，请检查 config.yaml');
+      eModel = parseMemoryModel(e.model as Record<string, unknown>);
+    }
+    if (eHost || eKey || eVer || eModel) {
+      embedded = {
+        ...(eHost ? { host: eHost } : {}),
+        ...(eKey ? { apiKey: eKey } : {}),
+        ...(eVer ? { version: eVer } : {}),
+        ...(eModel ? { model: eModel } : {}),
+      };
+    }
+  }
+  // 远程接入侧段（remote）：纯连接三件（endpoint / api_key / account）——LCB 不签发不代管，
+  // key 原样静态直发（身份由 key 自带）；endpoint 为 API base（不带 /mcp）
+  let remote: MemoryConfig['remote'];
+  if (m.remote !== undefined && m.remote !== null) {
+    if (typeof m.remote !== 'object' || Array.isArray(m.remote)) {
+      throw new Error('memory.remote 必须为对象（含 endpoint / api_key / account），请检查 config.yaml');
+    }
+    const r = m.remote as Record<string, unknown>;
+    const rEndpoint = str(r.endpoint, 'remote.endpoint');
+    if (rEndpoint && !/^https?:\/\//.test(rEndpoint)) {
+      throw new Error(`memory.remote.endpoint 必须为 http(s):// 开头的 URL（当前值：${rEndpoint}），请检查 config.yaml`);
+    }
+    const rKey = str(r.api_key, 'remote.api_key');
+    const rAccount = str(r.account, 'remote.account');
+    if (rEndpoint || rKey || rAccount) {
+      remote = {
+        ...(rEndpoint ? { endpoint: rEndpoint } : {}),
+        ...(rKey ? { apiKey: rKey } : {}),
+        ...(rAccount ? { account: rAccount } : {}),
+      } as MemoryConfig['remote'];
+    }
   }
   // 身份映射两字段（多机器人 → 共享 OpenViking 用户；配置页 saveDoc 以 camelCase 原样写 YAML）：
   // identityMap = appId → OpenViking user_id；displayNames = uid → 中文显示名。运行时的
@@ -464,7 +532,11 @@ export function normalizeMemory(doc: Record<string, unknown>): MemoryConfig | un
   const displayNames = parseUidRecord(m.displayNames, 'displayNames', 'uidKey');
   return {
     enabled,
-    mode,
+    // 激活侧开关：active 与 mode 恒同步（二者任写其一，active 优先），运行时消费方读 memoryActiveSide
+    mode: side,
+    active: side,
+    ...(embedded ? { embedded } : {}),
+    ...(remote ? { remote } : {}),
     ...(version ? { version } : {}),
     ...(endpoint ? { endpoint } : {}),
     ...(account ? { account } : {}),

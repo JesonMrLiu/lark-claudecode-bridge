@@ -21,7 +21,7 @@ import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import type { BridgeConfig, MemoryConfig } from '../types.js';
 import { MANAGED_OV_CONF, MEMORY_MANAGED_DIR } from '../memory-installer.js';
-import { DEFAULT_MEMORY_ACCOUNT, WEB_USER_ID, DEFAULT_MEMORY_UID, isValidUserId, memoryAccount, memoryEndpoint, ensureRemoteAccount, probeMemoryHealth, resolveMemoryUid } from '../memory.js';
+import { DEFAULT_MEMORY_ACCOUNT, WEB_USER_ID, DEFAULT_MEMORY_UID, isValidUserId, memoryAccount, memoryApiKey, memoryEndpoint, ensureRemoteAccount, probeMemoryHealth, resolveMemoryUid } from '../memory.js';
 import { maskSecret } from './config-api.js';
 
 /** 网页管理端用户约定 uid（方案 §四 阶段 3：{"user_id":"web"}）——定义移至 memory.ts
@@ -59,9 +59,11 @@ function managedRootKey(): string | undefined {
   } catch { return undefined; }
 }
 
-/** Admin API 用的 root key：config.memory.api_key 优先，受管 conf 兜底 */
+/** Admin API 用的 root key：激活侧生效 key 优先（memoryApiKey：embedded.api_key / remote.api_key /
+ *  平铺 api_key），受管 conf 兜底。remote 激活且 key 为客人 user key 时 Admin API 401/403——
+ *  各调用方已有优雅降级文案（用户与密钥 Tab 对远程客人实例不可管理属预期语义） */
 function resolveRootKey(memory: MemoryConfig | undefined): string | undefined {
-  return memory?.apiKey?.trim() || managedRootKey();
+  return (memory ? memoryApiKey(memory) : undefined) || managedRootKey();
 }
 
 // ============ Admin API 基础 ============
@@ -267,10 +269,11 @@ export interface MemoryUsersSnapshot {
   rootKey?: { configured: boolean; source: 'config' | 'ov-conf' | 'missing' };
 }
 
-/** Root 密钥状态（供快照携带；明文一律不放行，见 MemoryUsersSnapshot.rootKey） */
+/** Root 密钥状态（供快照携带；明文一律不放行，见 MemoryUsersSnapshot.rootKey）。
+ *  config 来源判定走激活侧生效 key（memoryApiKey：embedded.api_key / remote.api_key / 平铺 api_key） */
 function rootKeyStatus(memory: MemoryConfig | undefined): NonNullable<MemoryUsersSnapshot['rootKey']> {
   if (!memory) return { configured: false, source: 'missing' };
-  if (memory.apiKey?.trim()) return { configured: true, source: 'config' };
+  if (memoryApiKey(memory)) return { configured: true, source: 'config' };
   if (managedRootKey()) return { configured: true, source: 'ov-conf' };
   return { configured: false, source: 'missing' };
 }
@@ -470,7 +473,7 @@ export interface RevealRootResult {
 /**
  * 取 Root 密钥明文（单次放行 + 审计留痕）——**给 OpenViking Studio 的登录框用**。
  * 背景（用户实测卡点）：Studio 首屏要填「Root 或账号管理员 API 密钥」，而 LCB 配置页此前
- * 完全没有 root key 的入口，唯一长得像的「模型配置 → API Key」是智谱模型 key，填进去必然 401。
+ * 完全没有 root key 的入口，唯一长得像的「本地OV模型配置 → API Key」是智谱模型 key，填进去必然 401。
  * Studio 自己的提示写的是「Root API 密钥位于服务端 ov.conf 的 server.root_api_key」，本页就按
  * 同一口径给出处 + 复制按钮，别让用户自己在磁盘上翻配置文件。
  * 顺带校验：带 key 打一次 /api/v1/system/status（api_key 模式下鉴权通过的证明），把「拷贝即用」
@@ -479,7 +482,7 @@ export interface RevealRootResult {
 export async function revealRootKey(config: BridgeConfig): Promise<RevealRootResult> {
   const memory = config.memory;
   if (!memory) return { ok: false, error: 'memory 段未配置' };
-  const fromConfig = memory.apiKey?.trim();
+  const fromConfig = memoryApiKey(memory);
   const rootKey = resolveRootKey(memory);
   if (!rootKey) {
     return {

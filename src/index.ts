@@ -37,11 +37,11 @@ import { BRIDGE_MCP_JSON, readMcpServersFromJsonFile } from './web/skills-mcp-ap
 import { FEISHU_NOTIFY_SOP_PROMPT, TOOL_HINT_PROMPT } from './notify-sop.js';
 import { ensureProfileSettingsFile, resolveAppProfile, resolveAppProfileModel } from './app-profile.js';
 import {
-  MEMORY_PLUGIN_NAME, createMemoryProvider, ensureMemoryUserKeys, memoryBindHost, memoryEndpoint, memoryEnvFor, resolveMemoryUid,
+  MEMORY_PLUGIN_NAME, createMemoryProvider, ensureMemoryUserKeys, memoryActiveSide, memoryApiKey, memoryBindHost, memoryEndpoint, memoryEnvFor, resolveMemoryUid,
   type MemoryProvider,
 } from './memory.js';
 import { WEB_USER_ID, onUserKeyRotated, vaultStore } from './web/memory-users-api.js';
-import { cleanupClientCliConf, ensureClientCliConf, ensureMemoryServiceRunning, stopManagedServer } from './memory-installer.js';
+import { cleanupClientCliConf, ensureClientCliConf, ensureMemoryServiceRunning, isManagedRunning, stopManagedServer } from './memory-installer.js';
 import { isImageFile } from './util/file-types.js';
 import { SessionStore, migrateLegacySessions } from './session/session-store.js';
 import { handleCommand, applyWorkspaceSwitch, workspaceListMarkdown, deputyWorkspacePolicy } from './session/commands.js';
@@ -1624,6 +1624,22 @@ export async function startBridge(configPath: string = CONFIG_PATH): Promise<voi
     // 签发集合 = web（网页端身份；配置页移除「一键初始化」后由此自愈）+ 各 bot 关联身份
     //（ensureMemoryUserKeys 内部按 distinct uid 去重签发，共享身份只签一次、结果按 appId 展开）
     const desired = [WEB_USER_ID, ...config.apps.map((a) => a.appId)];
+    // 远程纯连接（active=remote）：**不探测不签发**——remote key 原样静态直发全部身份（web+各 bot），
+    // api_key 模式下身份由 key 自带（服务端剥声明头），identityMap 多身份隔离在该形态不生效。
+    // key 缺失时 env 只有 URL/身份声明（依赖 dev 远程或外部文件凭证通道兜底），落 warn 提示。
+    // 不走 Admin API ⇒ 无「服务不可达退避重试」语义，直接返回（远程可达性由启动自举探活呈现）
+    if (memoryActiveSide(config.memory) === 'remote') {
+      const remoteKey = memoryApiKey(config.memory);
+      memoryUserKeys.clear();
+      if (remoteKey) {
+        for (const id of desired) memoryUserKeys.set(id, remoteKey);
+        console.log(`[memory] 远程接入（${memoryEndpoint(config.memory)}）：静态 key 直发 ${desired.length} 个身份（不签发，身份由 key 自带）`);
+      } else {
+        console.warn(`[memory] 远程接入（${memoryEndpoint(config.memory)}）未配置 remote.api_key：`
+          + '若远程为 api_key 模式且无外部凭证通道（ovcli.conf/ov.conf），记忆读写将 401');
+      }
+      return;
+    }
     const outcomes = await ensureMemoryUserKeys(config.memory, desired);
     memoryUserKeys.clear();
     let unreachable = outcomes.size > 0;
@@ -1720,9 +1736,30 @@ export async function startBridge(configPath: string = CONFIG_PATH): Promise<voi
       if (memory?.enabled) {
         void refreshMemoryKeys();
         try { ensureClientCliConf(memory); } catch { /* 同启动口径，容错不阻断 */ } // 'updated' 自愈端点漂移
+        // 「只能启动一种」热切双向（2026-12-25）：切到远程 → 停掉在跑的受管本地实例（否则孤儿
+        // 进程继续占端口、旧 env 的常驻会话继续写本地）；切回本机 → 自动拉起（fire-and-forget，
+        // 报告落控制台）。env/密钥经上方 refreshMemoryKeys + 每任务现读即刻生效，无须重启
+        if (memoryActiveSide(memory) === 'remote') {
+          if (isManagedRunning()) {
+            stopManagedServer();
+            console.log('[memory] 已切到远程接入：受管本地实例已停止（只能启动一种）');
+          }
+        } else {
+          void ensureMemoryServiceRunning({
+            endpoint: memoryEndpoint(memory),
+            mode: 'embedded',
+            host: memoryBindHost(memory),
+            key: memoryApiKey(memory),
+          }).then((r) => console.log(`      ${r.ready ? '✅' : '⚠️'} ${r.detail}`)).catch(() => { /* 报告已收敛 */ });
+        }
       } else {
         memoryUserKeys.clear();
         try { cleanupClientCliConf(); } catch { /* 清理失败不影响停用：只删 LCB 骨架形状，手配/外部文件保留 */ }
+        // 关记忆同步停受管实例（不留无主本地进程）
+        if (isManagedRunning()) {
+          stopManagedServer();
+          console.log('[memory] 记忆已关闭：受管本地实例已停止');
+        }
       }
     },
   });
@@ -1853,8 +1890,11 @@ export async function startBridge(configPath: string = CONFIG_PATH): Promise<voi
       try {
         report = await ensureMemoryServiceRunning({
           endpoint: memoryEndpoint(memoryConf),
-          mode: memoryConf.mode,
+          // 激活侧感知：remote 激活 = 只探活远程（本地受管实例不拉起——「只能启动一种」）；
+          // embedded 激活 = 照旧自动拉起受管服务
+          mode: memoryActiveSide(memoryConf),
           host: memoryBindHost(memoryConf),
+          key: memoryApiKey(memoryConf),
         });
       } catch (e) {
         // 自举自身抛错（理论上 ensureMemoryServiceRunning 全程收敛为 report，这里是最后一道兜底）

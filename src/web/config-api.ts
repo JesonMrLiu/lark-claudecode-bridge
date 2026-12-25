@@ -71,6 +71,28 @@ export function applySecrets(newDoc: Record<string, unknown>, oldDoc: Record<str
       ? (oldDoc.memory as Record<string, unknown>)
       : {};
     if (isUnchangedSecret(newMemory.api_key)) newMemory.api_key = oldMemory.api_key;
+    // 双侧段 Key 同款回填（v0.x 双侧并存）：remote.api_key（远程 key）与 embedded.api_key（本机
+    // root key）按侧独立——「打开直接保存」不丢已配 Key，两侧凭证互不串扰
+    if (newMemory.remote && typeof newMemory.remote === 'object' && !Array.isArray(newMemory.remote)) {
+      const oldRemote = oldMemory.remote && typeof oldMemory.remote === 'object' && !Array.isArray(oldMemory.remote)
+        ? (oldMemory.remote as Record<string, unknown>)
+        : {};
+      const newRemote = newMemory.remote as Record<string, unknown>;
+      newMemory.remote = {
+        ...newRemote,
+        ...(isUnchangedSecret(newRemote.api_key) ? { api_key: oldRemote.api_key } : {}),
+      };
+    }
+    if (newMemory.embedded && typeof newMemory.embedded === 'object' && !Array.isArray(newMemory.embedded)) {
+      const oldEmbedded = oldMemory.embedded && typeof oldMemory.embedded === 'object' && !Array.isArray(oldMemory.embedded)
+        ? (oldMemory.embedded as Record<string, unknown>)
+        : {};
+      const newEmbedded = newMemory.embedded as Record<string, unknown>;
+      newMemory.embedded = {
+        ...newEmbedded,
+        ...(isUnchangedSecret(newEmbedded.api_key) ? { api_key: oldEmbedded.api_key } : {}),
+      };
+    }
     if (newMemory.model && typeof newMemory.model === 'object' && !Array.isArray(newMemory.model)) {
       const oldModel = oldMemory.model && typeof oldMemory.model === 'object' && !Array.isArray(oldMemory.model)
         ? (oldMemory.model as Record<string, unknown>)
@@ -119,6 +141,15 @@ export function docForClient(doc: Record<string, unknown>): Record<string, unkno
   if (out.memory && typeof out.memory === 'object' && !Array.isArray(out.memory)) {
     const m = { ...(out.memory as Record<string, unknown>) };
     m.api_key = maskSecret(typeof m.api_key === 'string' ? m.api_key : undefined);
+    // 双侧段 Key 脱敏（v0.x 双侧并存）：remote.api_key / embedded.api_key 只回显尾 4 位提示
+    if (m.remote && typeof m.remote === 'object' && !Array.isArray(m.remote)) {
+      const r = m.remote as Record<string, unknown>;
+      m.remote = { ...r, api_key: maskSecret(typeof r.api_key === 'string' ? r.api_key : undefined) };
+    }
+    if (m.embedded && typeof m.embedded === 'object' && !Array.isArray(m.embedded)) {
+      const e = m.embedded as Record<string, unknown>;
+      m.embedded = { ...e, api_key: maskSecret(typeof e.api_key === 'string' ? e.api_key : undefined) };
+    }
     if (m.model && typeof m.model === 'object' && !Array.isArray(m.model)) {
       const mm = m.model as Record<string, unknown>;
       m.model = {

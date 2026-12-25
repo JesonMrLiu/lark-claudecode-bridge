@@ -1,7 +1,7 @@
 // ============ 记忆增强（OpenViking 长期记忆） ============
 // 页内双 Tab：「服务与配置」|「用户与密钥」（形态同配置页分栏；侧边栏不加一级导航）。
 // - Tab1 服务与配置：服务状态 Panel（总开关 + 状态指标 + 启停/检查修复/刷新 + 安装流水线 stepper）
-//   + 模型配置 Panel（下划线式子 Tab：提炼 VLM | 向量 | 意图 | Rerank，各自独立配置；
+//   + 本地OV模型配置 Panel（下划线式子 Tab：提炼 VLM | 向量 | 意图 | Rerank，各自独立配置；
 //   P2 双端点，可选块 ✓ 角标；Rerank 支持「不启用」一键停用，二次确认后清空三件配置）。
 //   P1 保存即生效：模型变更保存后弹「立即生效」确认 → /api/memory/apply 重渲染 ov.conf + 重启服务。
 // - Tab2 用户与密钥：Studio 快捷栏（Root 密钥复制/打开） + 记忆用户列表（.urow：打开空间 /
@@ -529,8 +529,9 @@ export async function renderMemory(el) {
   const inst = st.install ?? {};
   const svcInstalled = !!inst.serverFound;
   const svcOk = !!st.health?.healthy;
-  // 远程模式（endpoint 指向非本机）：不引导本地安装，进已安装视图管理外部服务
-  const remoteConfigured = m.mode === 'remote' && !!m.endpoint && !isLocalHost(m.endpoint);
+  // 远程接入（激活侧感知）：remote 段端点优先，平铺端点兜底——非本机 + remote 激活 = 外部服务管理模式
+  const effectiveEp = m.effectiveEndpoint || m.endpoint || DEFAULT_ENDPOINT;
+  const remoteConfigured = m.mode === 'remote' && !!effectiveEp && !isLocalHost(effectiveEp);
   const showWizard = !svcInstalled && !svcOk && !remoteConfigured;
   const authInitNeeded = !!usersSnapshot?.authInitNeeded;
 
@@ -553,7 +554,7 @@ function renderWizard(el, { m, model, modelSaved }) {
       <h3>开始使用</h3>
       <span class="panel-sub">${modelSaved ? '模型配置已就绪——点右上「⚡ 一键安装」自动完成安装与接入' : '先在下方填写并保存模型配置，再一键安装'}</span>
       <div class="panel-actions">
-        <button class="btn sm primary" id="memInstall" ${modelSaved ? '' : 'disabled'} title="${modelSaved ? '自动完成安装与配置（检测/安装 uv → 服务 → 配置 → 拉起 → 插件）' : '请先在下方「模型配置」填写并保存（安装需要模型三件套）'}">⚡ 一键安装</button>
+        <button class="btn sm primary" id="memInstall" ${modelSaved ? '' : 'disabled'} title="${modelSaved ? '自动完成安装与配置（检测/安装 uv → 服务 → 配置 → 拉起 → 插件）' : '请先在下方「本地OV模型配置」填写并保存（安装需要模型三件套）'}">⚡ 一键安装</button>
       </div>
     </header>
     <div class="panel-body">
@@ -563,7 +564,7 @@ function renderWizard(el, { m, model, modelSaved }) {
   </div>
 
   <div class="panel">
-    <header class="panel-head"><h3>模型配置</h3>
+    <header class="panel-head"><h3>本地OV模型配置</h3>
       <span class="panel-sub">提炼与向量走 OpenAI 协议端点；意图 / Rerank 为可选增强</span>
       <div class="panel-actions">
         <button class="btn sm" id="memTest">测试连接</button>
@@ -608,13 +609,20 @@ function renderWizard(el, { m, model, modelSaved }) {
   bindModelForm(true, false);
   bindInstallActions(() => !modelSaved);
 
-  // 外部服务入口：保存远程 endpoint → remoteConfigured → 切到已安装（外部）视图
+  // 外部服务入口：保存远程 endpoint → remoteConfigured → 切到已安装（外部）视图。
+  // 双侧并存（v0.x）：端点同时写入平铺承载与 remote 段（memoryEndpoint 激活侧感知优先读 remote 段），
+  // active/mode 同步钉到 remote——保存即激活远程接入
   $('#memRemoteSave').onclick = async () => {
     const val = $('#memRemoteEp').value.trim();
     if (!/^https?:\/\//.test(val)) return toast('服务端点必须以 http(s):// 开头', true);
-    if (!S.doc.memory || typeof S.doc.memory !== 'object') S.doc.memory = { mode: 'remote', endpoint: val };
-    else { S.doc.memory.endpoint = val; if (!S.doc.memory.mode) S.doc.memory.mode = 'remote'; }
-    if (await saveDoc()) toast('已保存远程端点，切换为外部服务管理模式');
+    if (!S.doc.memory || typeof S.doc.memory !== 'object') S.doc.memory = {};
+    const seg = S.doc.memory;
+    seg.endpoint = val;
+    seg.mode = 'remote';
+    seg.active = 'remote';
+    if (!(seg.remote && typeof seg.remote === 'object')) seg.remote = {};
+    seg.remote.endpoint = val;
+    if (await saveDoc()) toast('已保存远程端点并激活远程接入（外部服务管理模式）');
   };
 }
 
@@ -622,7 +630,8 @@ function renderWizard(el, { m, model, modelSaved }) {
 
 function renderInstalled(el, { st, m, model, inst, state, meta, remoteConfigured, authInitNeeded }) {
   const ver = st.health?.version;
-  const endpoint = m.endpoint || DEFAULT_ENDPOINT;
+  // 生效端点（激活侧感知）：remote 激活显示 remote 端点，embedded 激活显示平铺承载端点
+  const endpoint = m.effectiveEndpoint || m.endpoint || DEFAULT_ENDPOINT;
   const authNote = st.authNote;
   const off = !m.enabled;
   svcOff = off; // 开关关闭时禁用服务操作按钮（renderInstallState 与之求或）
@@ -664,7 +673,7 @@ function renderInstalled(el, { st, m, model, inst, state, meta, remoteConfigured
   // 三件套未保存时禁用——把「缺模型」挡在点击之前
   const needModelFirst = !inst.confFound && !modelSavedCheck(model);
   const repairBtn = `<button class="btn sm" id="memInstall" ${off ? 'disabled' : ''} title="${needModelFirst
-    ? '受管服务配置缺失，生成配置需要模型三件套——请先在下方「模型配置」填写并保存'
+    ? '受管服务配置缺失，生成配置需要模型三件套——请先在下方「本地OV模型配置」填写并保存'
     : '重跑安装流水线（已就绪部件自动跳过）'}">检查修复</button>`;
   const refreshBtn = `<button class="btn sm" id="memRefresh" title="重新探活" ${off ? 'disabled' : ''}>↻ 刷新</button>`;
   const actionBtns = state === 'stopped'
@@ -672,6 +681,48 @@ function renderInstalled(el, { st, m, model, inst, state, meta, remoteConfigured
     : state === 'running'
       ? `${repairBtn} ${refreshBtn}${inst.managedRunning ? ` <button class="btn sm danger" id="memStop" title="停止 LCB 受管服务" ${off ? 'disabled' : ''}>⏹ 停止</button>` : ''}`
       : `${repairBtn} ${refreshBtn}`;
+
+  // ============ 接入方式（双侧并存 + 单激活，v0.x） ============
+  // 本机受管与远程接入可同时配置；active 开关决定当前激活哪侧——env 下发（OPENVIKING_URL/KEY）、
+  // hooks 会话写入目标、启停拉起全部跟随激活侧。切换即热生效（下一条消息起走新侧）
+  const activeSide = m.active || m.mode || 'remote';
+  const docRemote = (S.doc.memory && typeof S.doc.memory === 'object' && S.doc.memory.remote && typeof S.doc.memory.remote === 'object') ? S.doc.memory.remote : {};
+  const remoteKeyHint = (st.memory?.remote?.apiKey && st.memory.remote.apiKey.secretSet) ? st.memory.remote.apiKey.secretHint : '';
+  // 对侧状态灯（st.sides：后端对非激活侧已配置端点的探活结果）
+  const otherSideHealth = st.sides?.[activeSide === 'embedded' ? 'remote' : 'embedded']?.health;
+  const otherSideTxt = otherSideHealth
+    ? (otherSideHealth.healthy
+      ? '<span class="tag ok" title="对侧服务探活通过——可随时切换">对侧在线</span>'
+      : `<span class="tag warn" title="${esc(otherSideHealth.detail || '对侧服务探活未通过')}">对侧未通</span>`)
+    : '';
+  const accessPanel = `
+  <div class="panel">
+    <header class="panel-head"><h3>接入方式</h3>
+      <span class="panel-sub">本机受管与远程接入可同时配置，同一时刻只激活一侧——记忆读写与启停跟随激活侧</span>
+      <div class="panel-actions">${otherSideTxt}</div></header>
+    <div class="panel-body">
+      <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
+        <button class="btn sm ${activeSide === 'embedded' ? 'primary' : ''}" id="memSideEmb" ${off ? 'disabled' : ''} title="激活本机受管实例：LCB 自动拉起/停止本机 OpenViking，密钥走 Admin API 自动签发">💻 本机受管${activeSide === 'embedded' ? '（当前）' : ''}</button>
+        <button class="btn sm ${activeSide === 'remote' ? 'primary' : ''}" id="memSideRemote" ${off ? 'disabled' : ''} title="激活远程接入：只配连接（端点 + Key），LCB 不签发不代管，记忆读写直达远程实例">☁ 远程接入${activeSide === 'remote' ? '（当前）' : docRemote.endpoint ? '' : '（未配置）'}</button>
+      </div>
+      <details ${activeSide === 'remote' && docRemote.endpoint ? '' : docRemote.endpoint ? '' : 'open'}>
+        <summary class="fld" style="cursor:pointer">远程连接配置 ${docRemote.endpoint ? `<code style="font-size:11.5px">${esc(docRemote.endpoint)}</code>` : '<span class="hint">（未配置——填好端点并保存后即可切换）</span>'}</summary>
+        <div style="margin-top:10px">
+          <div class="row" style="align-items:end;margin-bottom:12px">
+            <div style="flex:1;min-width:0"><label class="fld">服务端点（API base，不带 /mcp）</label><input type="text" id="memRemoteCfgEp" value="${esc(docRemote.endpoint || '')}" placeholder="https://ov.example.com"></div>
+          </div>
+          <div class="row" style="align-items:end;margin-bottom:12px">
+            <div style="flex:1;min-width:0"><label class="fld">远程 Key（root / user key 均可）${remoteKeyHint ? ` <span class="tag off">已保存 ${esc(remoteKeyHint)}</span>` : ''}</label><input type="password" id="memRemoteCfgKey" placeholder="${remoteKeyHint ? '留空 = 不修改已保存 Key' : '远程实例签发的 API Key'}"></div>
+            <div style="flex:1;min-width:0"><label class="fld">账号（可选）</label><input type="text" id="memRemoteCfgAccount" value="${esc(docRemote.account || '')}" placeholder="api_key 模式身份由 Key 自带，通常留空"></div>
+          </div>
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+            <button class="btn sm primary" id="memRemoteCfgSave">保存远程配置</button>
+            <span class="hint">纯连接接入：LCB 不签发、不代管；Key 原样直发，身份由 Key 自带（identityMap 多身份隔离在该形态不生效）</span>
+          </div>
+        </div>
+      </details>
+    </div>
+  </div>`;
 
   el.innerHTML = `
   <div class="panel">
@@ -690,9 +741,10 @@ function renderInstalled(el, { st, m, model, inst, state, meta, remoteConfigured
       <div id="memInstallHint" class="hint" style="margin-top:8px"></div>
     </div>
   </div>
+  ${accessPanel}
   ${off ? '<div class="block-disabled">' : ''}
   <div class="panel">
-    <header class="panel-head"><h3>模型配置</h3>
+    <header class="panel-head"><h3>本地OV模型配置</h3>
       <div class="panel-actions">
         <button class="btn sm" id="memTest">测试连接</button>
         <button class="btn sm primary" id="memSaveModel">保存配置</button>
@@ -761,6 +813,69 @@ function renderInstalled(el, { st, m, model, inst, state, meta, remoteConfigured
   bindModelForm(false, true);
   // 已安装视图：检查/修复门禁——受管 conf 已存在时放行（沿用现值重跑）；缺失时与向导同口径要模型三件套
   bindInstallActions(() => needModelFirst);
+  // 远程激活时的「▶ 启动服务」语义确认：拉起的是本机受管实例（维护用途），会话记忆仍走远程
+  if (activeSide === 'remote') {
+    const startBtnRemote = $('#memStart');
+    if (startBtnRemote) {
+      const prevStart = startBtnRemote.onclick;
+      startBtnRemote.onclick = async () => {
+        if (!(await confirmDialog({
+          title: '启动本机受管实例',
+          message: '当前激活的是 <b>☁ 远程接入</b>——「启动服务」拉起的是本机受管实例（维护用途：查数据/看日志），会话记忆仍走远程。<br><br>确认拉起？',
+          confirmText: '拉起',
+        }))) return;
+        prevStart?.();
+      };
+    }
+  }
+
+  // ============ 接入方式绑定（切换 + 远程配置保存） ============
+  // 切激活侧：写 active + mode 双键（兼容旧读取方）→ 确认 → 保存 → 重渲染。
+  // 热生效语义：env 每任务现读，下一条消息即走新侧；常驻进程经配置指纹自动回收重建
+  const bindSide = (side) => async () => {
+    if ((m.active || m.mode) === side) return;
+    const seg = (S.doc.memory && typeof S.doc.memory === 'object') ? S.doc.memory : {};
+    if (side === 'remote' && !(seg.remote && seg.remote.endpoint)) {
+      toast('请先在下方「远程连接配置」填好服务端点并保存', true);
+      return;
+    }
+    const prevSide = seg.active || seg.mode;
+    if (!(await confirmDialog({
+      title: '切换激活侧',
+      message: side === 'remote'
+        ? '切到 <b>☁ 远程接入</b>：记忆读写将直达远程实例，本机受管服务不再自动拉起。<br><br>两侧记忆互相独立（切换 = 换记忆大脑，不迁移数据）。确认切换？'
+        : '切回 <b>💻 本机受管</b>：LCB 将自动拉起本机 OpenViking 服务，记忆读写回到本机。<br><br>确认切换？',
+      confirmText: '切换',
+    }))) return;
+    if (!S.doc.memory || typeof S.doc.memory !== 'object') S.doc.memory = {};
+    S.doc.memory.active = side;
+    S.doc.memory.mode = side;
+    if (await saveDoc()) {
+      toast(side === 'remote' ? '已激活远程接入——hooks 读写直达远程（下一条消息起生效）' : '已激活本机受管——LCB 将自动拉起本机服务（下一条消息起生效）');
+      hooks.rerender();
+    }
+  };
+  const embBtn = $('#memSideEmb');
+  if (embBtn) embBtn.onclick = bindSide('embedded');
+  const remBtn = $('#memSideRemote');
+  if (remBtn) remBtn.onclick = bindSide('remote');
+
+  // 远程连接配置保存（端点必填；Key 留空 = 不修改已保存值，doc 中的脱敏对象原样保留由后端回填）
+  const remoteCfgSave = $('#memRemoteCfgSave');
+  if (remoteCfgSave) remoteCfgSave.onclick = async () => {
+    const ep = $('#memRemoteCfgEp').value.trim();
+    if (!/^https?:\/\//.test(ep)) return toast('服务端点必须以 http(s):// 开头（API base，不带 /mcp）', true);
+    if (!S.doc.memory || typeof S.doc.memory !== 'object') S.doc.memory = {};
+    const seg = S.doc.memory;
+    const prev = (seg.remote && typeof seg.remote === 'object') ? seg.remote : {};
+    const next = { ...prev, endpoint: ep };
+    const key = $('#memRemoteCfgKey').value.trim();
+    if (key) next.api_key = key;
+    const acct = $('#memRemoteCfgAccount').value.trim();
+    if (acct) next.account = acct; else delete next.account;
+    seg.remote = next;
+    if (await saveDoc()) toast('远程连接配置已保存' + ((seg.active || seg.mode) === 'remote' ? '（当前已激活远程接入）' : '——切到「☁ 远程接入」即启用'));
+  };
 }
 
 /** 模型三件套就绪判定（status 数据源：apiBase/vlmModel/embeddingModel） */
@@ -898,7 +1013,7 @@ function openStudioGuideModal() {
       <div class="desc" style="margin:0 0 4px">用于<b>管理</b>：列出用户、复制/重置他人密钥、账号设置。用它登录后，Studio 里的身份<b>固定显示为 <code>default</code> 且无法切换</b>——这是 Studio 的设计（管理员凭证不含具体用户身份），<b>不代表机器人记忆没隔离</b>。</div>
       <div class="sub-title" style="margin-top:14px">方式二 · 查看某个机器人的记忆（该机器人的用户密钥）</div>
       <div class="desc" style="margin:0 0 4px">在用户列表点那一行<b>「打开记忆空间」</b>：密钥自动进剪贴板并打开该身份的记忆页，粘贴一次即可进入。每个机器人一把独立密钥、一机一目录，数据物理隔离。</div>
-      <div class="banner warn" style="margin-top:12px"><span>⚠️ 两种登录态<b>不能互相切换</b>：看 A 机器人就用 A 的密钥进。<br>⚠️ <b>不要</b>把「模型配置」里的模型厂商 API Key（智谱等）填进 Studio——那是调模型用的，与鉴权无关，填了必 401。</span></div>
+      <div class="banner warn" style="margin-top:12px"><span>⚠️ 两种登录态<b>不能互相切换</b>：看 A 机器人就用 A 的密钥进。<br>⚠️ <b>不要</b>把「本地OV模型配置」里的模型厂商 API Key（智谱等）填进 Studio——那是调模型用的，与鉴权无关，填了必 401。</span></div>
       <div class="hint" style="margin-top:12px">Root 密钥状态：${stateHtml}</div>`,
     footHtml: `<span class="sp"></span><button class="btn primary" id="mgOk">知道了</button>`,
   });

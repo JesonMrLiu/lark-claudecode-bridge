@@ -618,7 +618,7 @@ export async function runStartPipeline(opts: { configPath: string }): Promise<In
     if (!bin) throw new Error('未检测到已安装的 OpenViking 服务（openviking-server）——请点「检查修复」自动补齐运行时与服务');
     const confPath = existsSync(MANAGED_OV_CONF) ? MANAGED_OV_CONF
       : existsSync(EXTERNAL_OV_CONF) ? EXTERNAL_OV_CONF : undefined;
-    if (!confPath) throw new Error('未找到服务配置（ov.conf）——请点「检查修复」自动生成（需先在「模型配置」卡填好并保存）');
+    if (!confPath) throw new Error('未找到服务配置（ov.conf）——请点「检查修复」自动生成（需先在「本地OV模型配置」卡填好并保存）');
     const external = confPath === EXTERNAL_OV_CONF;
     set('locate', 'done', `服务：${bin}${external ? `；配置：${confPath}（外部，LCB 仅代为拉起、不改写）` : '；配置：受管 ov.conf'}`);
     // ② 拉起 + 探活（已有受管实例且探活通过 → skipped）
@@ -733,6 +733,9 @@ export async function ensureMemoryServiceRunning(opts: {
   foregroundMs?: number;
   /** 受管服务绑定地址（memory.host；缺省 127.0.0.1，0.0.0.0 = 局域网可访问） */
   host?: string;
+  /** 探活鉴权 key（激活侧生效 key）：远程实例 /health 启用鉴权时带上才不误报 auth；
+   *  本机 dev 回环服务忽略该 header，传与不传等价 */
+  key?: string;
 }): Promise<MemoryAutoStartReport> {
   const trigger = opts.trigger ?? 'lcb-start';
   const foregroundMs = opts.foregroundMs ?? 60_000;
@@ -748,7 +751,12 @@ export async function ensureMemoryServiceRunning(opts: {
   };
   // 远程模式：只探活不代管（拉起别人的服务是越权）
   if ((opts.mode ?? 'embedded') !== 'embedded' || !isLoopbackEndpoint(opts.endpoint)) {
-    const h = await probeMemoryHealth(opts.endpoint, 2000);
+    // 「只能启动一种」：远程/非回环激活时，在跑的 LCB 受管本地实例一并回收（自举与热切同语义）
+    if (isManagedRunning()) {
+      stopManagedServer();
+      console.log('[memory] 远程模式：受管本地实例已停止（只能启动一种）');
+    }
+    const h = await probeMemoryHealth(opts.endpoint, 2000, opts.key);
     return finish({
       ready: h.healthy,
       started: false,
@@ -1183,7 +1191,8 @@ interface MemoryWriteback {
   /** 键可选：启动流水线的外部配置场景只补插件引用，不写 endpoint/mode（不动用户现值） */
   endpoint?: string;
   mode?: 'embedded';
-  /** 首装生成的 root_api_key 回写 memory.api_key（复用已有 key 时不写，不动用户现值） */
+  /** 首装生成的 root_api_key 回写（复用已有 key 时不写，不动用户现值）。归属侧感知：
+   *  yaml 已有 embedded 段 → 写 embedded.api_key（与本机侧同域）；否则平铺 api_key（存量形状） */
   apiKey?: string;
 }
 
@@ -1206,12 +1215,31 @@ export function writeBackConfig(configPath: string, wb: MemoryWriteback, pluginP
   const ensureSet = (node: { get(k: string): unknown; set(k: string, v: unknown): unknown }, key: string, val: unknown) => {
     if (val !== undefined && JSON.stringify(node.get(key)) !== JSON.stringify(val)) { node.set(key, val); changed = true; }
   };
-  if (mem && typeof mem === 'object') {
-    ensureSet(mem as unknown as { get(k: string): unknown; set(k: string, v: unknown): unknown }, 'endpoint', wb.endpoint);
-    ensureSet(mem as unknown as { get(k: string): unknown; set(k: string, v: unknown): unknown }, 'mode', wb.mode);
-    if (wb.apiKey) ensureSet(mem as unknown as { get(k: string): unknown; set(k: string, v: unknown): unknown }, 'api_key', wb.apiKey);
+  const memNode = mem as unknown as { get(k: string): unknown; set(k: string, v: unknown): unknown } | undefined;
+  if (memNode && typeof memNode === 'object') {
+    ensureSet(memNode, 'endpoint', wb.endpoint);
+    // 激活侧保护（2026-12-25 实测事故）：yaml 已显式 remote（active/mode 任一）时**不回写激活侧**——
+    // 安装/启动/立即生效流水线是本机侧维护工具，运行它不能把用户选定的远程接入翻转回本机
+    //（曾因此远程激活后 env 全量回落本地、会话静默写本地）。仅现值非 remote 时才双写钉 embedded
+    const curSide = memNode.get('active') ?? memNode.get('mode');
+    if (curSide !== 'remote') {
+      ensureSet(memNode, 'mode', wb.mode);
+      // active 与 mode 双写同步（normalizeMemory 以 active 优先）：新建段/存量 embedded 配置
+      // 装完即钉 embedded，避免残留缺省 remote 把刚装好的本机服务旁路掉
+      ensureSet(memNode, 'active', wb.mode);
+    }
+    // api_key 归属侧感知：yaml 已有 embedded 段 → 写 embedded.api_key（与本机侧 root key 同域，
+    // 不污染 remote.api_key）；无段 → 平铺 api_key（存量形状，向后兼容）
+    if (wb.apiKey) {
+      const emb = memNode.get('embedded') as { get(k: string): unknown; set(k: string, v: unknown): unknown } | undefined;
+      if (emb && typeof emb === 'object' && typeof emb.get === 'function') {
+        ensureSet(emb, 'api_key', wb.apiKey);
+      } else {
+        ensureSet(memNode, 'api_key', wb.apiKey);
+      }
+    }
   } else if (wb.endpoint) {
-    doc.set('memory', { enabled: true, mode: wb.mode ?? 'embedded', endpoint: wb.endpoint, ...(wb.apiKey ? { api_key: wb.apiKey } : {}) });
+    doc.set('memory', { enabled: true, mode: wb.mode ?? 'embedded', active: wb.mode ?? 'embedded', endpoint: wb.endpoint, ...(wb.apiKey ? { api_key: wb.apiKey } : {}) });
     changed = true;
   }
   if (pluginPath) {
@@ -1348,7 +1376,7 @@ export async function runInstall(opts: InstallOptions): Promise<InstallState> {
     const confExists = existsSync(MANAGED_OV_CONF);
     const m = opts.model;
     if (!confExists && (!m || !m.apiBase || !m.vlmModel || !m.embeddingModel)) {
-      throw new Error('首装需要记忆模型三件套：api_base / vlm_model（提炼）/ embedding_model（向量）——请先在「记忆模型配置」卡填表并保存（可先 [测试连接] 验证），再点一键开启');
+      throw new Error('首装需要记忆模型三件套：api_base / vlm_model（提炼）/ embedding_model（向量）——请先在「本地OV模型配置」卡填表并保存（可先 [测试连接] 验证），再点一键开启');
     }
     if (confExists && !m) {
       // 重跑且未传模型：沿用现有 conf 原文（不重渲染——重渲染空模型会生成坏 conf 且更换 root_api_key）
